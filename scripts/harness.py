@@ -208,12 +208,13 @@ def run_tests(cluster, checks):
     after = eventually(truncated, "the leader truncates the log of the cut-off follower")
     assert after["first_log_index"] == after["snapshot_index"] + 1
     after["log"] = request(cluster.ports[leader], "/debug/log-stats")
-    removed = set(before["files"]) - set(after["log"]["files"])
+    removed = {name for name in set(before["files"]) - set(after["log"]["files"])
+               if name.endswith(".raftlog")}
     assert removed, f"No physical Raft files reclaimed: {before} -> {after['log']}"
     cluster.partition(lagging, False)
     cluster.converged("snapshot-marker", "caught-up")
     assert cluster.local(lagging, "gc/15") == "511:" + "x" * 4096
-    assert cluster.status(lagging)["installed_snapshots"] > 0
+    assert cluster.status(lagging)["installed_snapshots"] > stale["installed_snapshots"]
     passed("lagging_follower_catchup", lagging_node=lagging)
 
     # Restart every member after the checkpoints.

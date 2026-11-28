@@ -172,13 +172,13 @@ func TestSnapshotApplyKeepsPeerReplicationLive(t *testing.T) {
 	require.Eventually(t, func() bool {
 		state, err := c.http(lagging, "/status", nil)
 		return err == nil && state["commit_index"].(float64) >= target &&
-			state["installed_snapshots"].(float64) == 0
+			state["installed_snapshots"] == stale["installed_snapshots"]
 	}, time.Second, 10*time.Millisecond, "peer replication waited for state installation")
 	applyDelay(t, c, lagging, 0)
 	require.Eventually(t, func() bool {
 		state, err := c.http(lagging, "/status", nil)
 		return err == nil && state["applied_index"].(float64) >= target &&
-			state["installed_snapshots"].(float64) > 0
+			state["installed_snapshots"].(float64) > stale["installed_snapshots"].(float64)
 	}, 5*time.Second, 20*time.Millisecond)
 	follower := client(t, []string{c.addresses[lagging-1]})
 	response, err := follower.Get(ctx, "snapshot-apply", clientv3.WithSerializable())

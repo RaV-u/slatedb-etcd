@@ -266,7 +266,7 @@ func TestWatchLeaseRestartAndSnapshot(t *testing.T) {
 	c.cutOff(lagging, false)
 	require.Eventually(t, func() bool {
 		status, err := c.http(lagging, "/status", nil)
-		return err == nil && status["installed_snapshots"].(float64) > 0
+		return err == nil && status["installed_snapshots"].(float64) > stale["installed_snapshots"].(float64)
 	}, 10*time.Second, 50*time.Millisecond, "follower did not install a snapshot")
 	follower := client(t, []string{c.addresses[lagging-1]})
 	events := collectWatch(t, follower, "leased/", 3, clientv3.WithPrefix(), clientv3.WithRev(txn.Header.Revision), clientv3.WithPrevKV())

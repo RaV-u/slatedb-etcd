@@ -203,7 +203,7 @@ func TestCompactionRecovery(t *testing.T) {
 	installed := false
 	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {
 		s, err := c.http(lagging, "/status", nil)
-		if err == nil && s["installed_snapshots"].(float64) > 0 {
+		if err == nil && s["installed_snapshots"].(float64) > stale["installed_snapshots"].(float64) {
 			installed = true
 			break
 		}
