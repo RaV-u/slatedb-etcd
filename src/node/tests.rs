@@ -328,12 +328,25 @@ fn automatic_checkpoints_rotate_across_members_without_wrapping() {
 async fn future_checkpoint_and_automatic_checkpoints_do_not_stop_apply() {
     let dir = tempfile::tempdir().unwrap();
     seed_log(dir.path(), 100);
+    // A shared base at 32 makes the automatic checkpoint of `snapshot_every` 32 due at open.
+    super::schedule::pause_tests::publish_base(dir.path(), |state| {
+        Box::pin(async move {
+            for index in 2..32 {
+                state.apply(index, None).await.unwrap();
+            }
+            state.write_raw(&[(b"data/auto", b"due")]);
+        })
+    })
+    .await;
     let (events, mut receiver) = mpsc::channel(256);
     let mut config = options(dir.path());
     config.snapshot_every = 32;
     let mut node = Node::open_with_transport(config, events, Some(BTreeMap::new()))
         .await
         .unwrap();
+    assert_eq!(node.state.applied, 32);
+    assert!(node.checkpoints.automatic_due(node.checkpointable(), 0));
+    let mut replied = false;
     let (tx, mut reply) = oneshot::channel();
     node.handle(Event::Checkpoint(tx), &mut vec![])
         .await
@@ -348,16 +361,22 @@ async fn future_checkpoint_and_automatic_checkpoints_do_not_stop_apply() {
             node.handle(event, &mut vec![]).await.unwrap();
         }
         node.finish_checkpoint_waiters().unwrap();
-        // A follower with no leader publishes no checkpoint, so its base and record stay. The
-        // checkpoint completes once apply reaches the commit index.
-        if let Ok(result) = reply.try_recv() {
-            assert_eq!(result.unwrap()["applied_index"], 100);
-            assert_eq!(node.state.applied, 100);
+        // A follower with no leader publishes no checkpoint. The manual checkpoint completes once
+        // apply reaches the commit index.
+        if !replied {
+            if let Ok(result) = reply.try_recv() {
+                assert_eq!(result.unwrap()["applied_index"], 100);
+                assert_eq!(node.state.applied, 100);
+                replied = true;
+            }
+        }
+        // The due automatic checkpoint then records the base.
+        if replied && node.raw.store().snapshot_index() == 32 {
             return;
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    panic!("checkpoint blocked state apply");
+    panic!("checkpoint blocked state apply, or the automatic checkpoint did not run");
 }
 
 #[tokio::test]
@@ -385,7 +404,7 @@ async fn received_snapshot_fences_an_older_batch_and_later_entries() {
         },
     };
     let snapshot = command("snapshot");
-    let id = super::schedule::pause_tests::publish_base(dir.path(), |state| {
+    let (id, row) = super::schedule::pause_tests::publish_base(dir.path(), |state| {
         Box::pin(async move {
             // The snapshot has term 2.
             state.entry_term = 2;
@@ -397,7 +416,7 @@ async fn received_snapshot_fences_an_older_batch_and_later_entries() {
     })
     .await;
     node.shared_source().receive(id).await.unwrap();
-    let message = super::schedule::pause_tests::view_snapshot(id);
+    let message = super::schedule::pause_tests::view_snapshot(id, row, 200, 2);
     node.raw.step(message).unwrap();
     node.drive_ready().await.unwrap();
     node.drain_log().await.unwrap();
@@ -2558,7 +2577,7 @@ async fn an_equal_index_snapshot_clears_the_request_and_keeps_the_log() {
     node.drive_ready().await.unwrap();
     node.drain_apply().await.unwrap();
     assert_eq!(node.state.applied, 20);
-    let id = super::schedule::pause_tests::publish_base(dir.path(), |state| {
+    let (id, row) = super::schedule::pause_tests::publish_base(dir.path(), |state| {
         Box::pin(async move {
             for index in 2..=20 {
                 state.apply(index, None).await.unwrap();
@@ -2566,9 +2585,7 @@ async fn an_equal_index_snapshot_clears_the_request_and_keeps_the_log() {
         })
     })
     .await;
-    let mut record = super::schedule::pause_tests::view_snapshot(id).take_snapshot();
-    record.mut_metadata().index = 20;
-    record.mut_metadata().term = 1;
+    let record = super::schedule::pause_tests::view_snapshot(id, row, 20, 1).take_snapshot();
     let message = |kind: MessageType| Message {
         msg_type: kind as i32,
         from: 2,

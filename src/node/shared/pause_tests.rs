@@ -6,13 +6,13 @@ use raft::eraftpb::{HardState, Snapshot};
 
 /// Write a shared checkpoint into the store of the member at `dir`, as a leader of its cluster
 /// would. `fill` applies entries above the seed at index 1, or above the newest checkpoint.
-/// Return the checkpoint.
+/// Return the checkpoint and its row, the index of its last write.
 pub(in crate::node) async fn publish_base(
     dir: &std::path::Path,
     fill: impl for<'a> FnOnce(
         &'a mut StateMachine,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>>,
-) -> uuid::Uuid {
+) -> (uuid::Uuid, u64) {
     use crate::state::shared::tests::{checkpoint, writer};
     let mut options = crate::state::shared::tests::options();
     options.voters = vec![1, 2, 3];
@@ -25,19 +25,20 @@ pub(in crate::node) async fn publish_base(
     state.members = std::sync::Arc::new(crate::cluster::Store::initial(&peers));
     // A base records the term of its last entry. The seeded log has term 1.
     state.entry_term = 1;
-    // A later checkpoint starts from the newest one.
+    // A later checkpoint starts from the newest one. Its writes take the sequence numbers after
+    // the row of that one.
+    let mut written = state.applied;
     if state.applied == 0 {
         state.seed_for_test(1).await.unwrap();
     }
     fill(&mut state).await;
     let writer = writer(&state).await;
-    let mut written = 0;
     let base = checkpoint(&state, &writer, &mut written).await;
-    let id = base.checkpoint.unwrap();
+    let (id, row) = (base.checkpoint.unwrap(), base.applied);
     drop(base);
     writer.close().await.unwrap();
     state.close().await.unwrap();
-    id
+    (id, row)
 }
 
 /// A member at `dir` whose stored state holds the diagnostic value `bad`, which is not UTF-8,
@@ -106,7 +107,7 @@ async fn held_member(dir: &std::path::Path) -> Node {
 /// a shared checkpoint that `node` received. Its members row and its ConfState hold voters 1 to
 /// 3 and no learner.
 pub(in crate::node) async fn covering_snapshot(node: &Node, dir: &std::path::Path) -> Message {
-    let id = publish_base(dir, |state| {
+    let (id, row) = publish_base(dir, |state| {
         Box::pin(async move {
             // The snapshot has term 2.
             state.entry_term = 2;
@@ -117,19 +118,23 @@ pub(in crate::node) async fn covering_snapshot(node: &Node, dir: &std::path::Pat
     })
     .await;
     node.shared_source().receive(id).await.unwrap();
-    view_snapshot(id)
+    view_snapshot(id, row, 200, 2)
 }
 
-/// A snapshot of index 200 and term 2 from leader 2 to member 1 that names checkpoint `id`.
-/// Its ConfState holds voters 1 to 3.
-pub(in crate::node) fn view_snapshot(id: uuid::Uuid) -> Message {
+/// A snapshot of `index` and `term` from leader 2 to member 1. It names checkpoint `id` with its
+/// row `row`. Its ConfState holds voters 1 to 3.
+pub(in crate::node) fn view_snapshot(id: uuid::Uuid, row: u64, index: u64, term: u64) -> Message {
     let mut snapshot = Snapshot::default();
-    snapshot.mut_metadata().index = 200;
-    snapshot.mut_metadata().term = 2;
+    snapshot.mut_metadata().index = index;
+    snapshot.mut_metadata().term = term;
     snapshot.mut_metadata().mut_conf_state().voters = vec![1, 2, 3];
-    snapshot.data = crate::state::transfer::ViewDescriptor::new(id)
-        .encode()
-        .unwrap();
+    // A record above the row of its checkpoint names that row.
+    let view = if row < index {
+        crate::state::transfer::ViewDescriptor::above_row(id, row)
+    } else {
+        crate::state::transfer::ViewDescriptor::new(id)
+    };
+    snapshot.data = view.encode().unwrap();
     let mut message = Message::default();
     message.set_msg_type(MessageType::MsgSnapshot);
     message.from = 2;
