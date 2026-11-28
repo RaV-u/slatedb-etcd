@@ -1,6 +1,6 @@
 {
-  "created_at": "2026-11-19T04:04:14.575855+00:00",
-  "binary_sha256": "5539f529bb5b163f1e364b774305afca839d50c5c64289009b51fd3c6c9b0c8f",
+  "created_at": "2026-11-28T20:16:55.653150+00:00",
+  "binary_sha256": "e919ce64fa925a15e621131e0e2db44e5ddccc100e4d87ebc5e12d9df08d82e3",
   "reference_etcd": "3.6.5",
   "client": "go.etcd.io/etcd/client/v3 v3.6.5",
   "go": "go version go1.25.6 darwin/arm64",
@@ -20,50 +20,55 @@
     "./..."
   ],
   "profile": "supported-capabilities",
-  "log": "<repo>/tmp/test-results/rustfs-recovery.jsonl",
+  "log": "<repo>/tmp/test-results/s3.jsonl",
   "tests": [
     {
-      "name": "TestS3Recovery/delayed-put-keeps-raft-active",
+      "name": "TestS3Recovery/delayed-upload-keeps-raft-active",
       "result": "pass",
-      "seconds": 0.05
+      "seconds": 0.37
     },
     {
-      "name": "TestS3Recovery/lost-put-response",
+      "name": "TestS3Recovery/lost-upload-response",
       "result": "pass",
-      "seconds": 0.33
+      "seconds": 1.03
     },
     {
-      "name": "TestS3Recovery/outage-crash-and-recovery",
+      "name": "TestS3Recovery/upload-outage-crash-and-recovery",
       "result": "pass",
-      "seconds": 1.91
+      "seconds": 1.58
     },
     {
       "name": "TestS3Recovery/read-outage-at-restart",
       "result": "pass",
-      "seconds": 0.11
+      "seconds": 0.09
     },
     {
-      "name": "TestS3Recovery/snapshot-transfer-and-full-restart",
+      "name": "TestS3Recovery/read-outage-during-snapshot-install",
       "result": "pass",
-      "seconds": 1.51
+      "seconds": 6.3
+    },
+    {
+      "name": "TestS3Recovery/full-restart",
+      "result": "pass",
+      "seconds": 1.24
     },
     {
       "name": "TestS3Recovery",
       "result": "pass",
-      "seconds": 5.44
+      "seconds": 11.94
     }
   ],
-  "counts": {
-    "pass": 6
-  },
-  "leaf_counts": {
-    "pass": 5
-  },
-  "passed": true,
-  "complete": true,
   "object_store": {
     "name": "RustFS",
     "version": "1.0.6",
     "binary_sha256": "80cb1c34190b1fcc60b4ca5fc8413f0dc11bd10b3fc40c8f2dd6c6eab585c198"
-  }
+  },
+  "counts": {
+    "pass": 7
+  },
+  "leaf_counts": {
+    "pass": 6
+  },
+  "passed": true,
+  "complete": true
 }

@@ -44,6 +44,9 @@ type cluster struct {
 	deferStart bool
 	// storeArgs holds the shared state flags of every member, also of a member that joins later.
 	storeArgs []string
+	// memberStore, when set, replaces storeArgs with the flags of one member. A fault proxy uses it
+	// to give each member its own endpoint to the same store.
+	memberStore func(id int) []string
 }
 
 func listenLocal(t *testing.T) net.Listener {
@@ -182,7 +185,11 @@ func (c *cluster) start(id int) {
 	c.t.Helper()
 	args := []string{"--id", strconv.Itoa(id), "--listen", endpointHost(c.addresses[id-1]), "--dir", filepath.Join(c.root, fmt.Sprintf("node-%d", id)), "--cluster-id", filepath.Base(c.root), "--snapshot-every", fmt.Sprint(c.snapshotEvery), "--enable-fault-controls"}
 	args = append(args, c.args...)
-	args = append(args, c.storeArgs...)
+	if c.memberStore != nil {
+		args = append(args, c.memberStore(id)...)
+	} else {
+		args = append(args, c.storeArgs...)
+	}
 	peers := c.addresses
 	if len(c.peerAddresses) != 0 {
 		peers = c.peerAddresses
