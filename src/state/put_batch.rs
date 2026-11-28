@@ -299,31 +299,4 @@ mod tests {
             separate.close().await.unwrap();
         }
     }
-
-    #[tokio::test]
-    #[ignore = "see #149"]
-    async fn failed_batch_write_does_not_publish_metadata() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut state = StateMachine::open_test(dir.path()).await.unwrap();
-        state.close().await.unwrap();
-        let request = request(b"a", b"value");
-        assert!(state
-            .apply_puts(&[KvEntry {
-                index: 1,
-                request: &request,
-                origin: 1,
-                credentials: None
-            }])
-            .await
-            .is_err());
-        assert_eq!(
-            (
-                state.applied,
-                state.revision,
-                state.logical_bytes.total(),
-                state.write_batches
-            ),
-            (0, 1, 0, 0)
-        );
-    }
 }

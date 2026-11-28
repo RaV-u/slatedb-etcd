@@ -506,4 +506,4 @@ impl Node {
 
 #[cfg(test)]
 #[path = "shared/pause_tests.rs"]
-mod pause_tests;
+pub(super) mod pause_tests;

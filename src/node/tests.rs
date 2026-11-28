@@ -325,16 +325,28 @@ fn automatic_checkpoints_rotate_across_members_without_wrapping() {
 }
 
 #[tokio::test]
-#[ignore = "see #149"]
 async fn future_checkpoint_and_automatic_checkpoints_do_not_stop_apply() {
     let dir = tempfile::tempdir().unwrap();
     seed_log(dir.path(), 100);
+    // A shared base at 32 makes the automatic checkpoint of `snapshot_every` 32 due at open.
+    super::schedule::pause_tests::publish_base(dir.path(), |state| {
+        Box::pin(async move {
+            for index in 2..32 {
+                state.apply(index, None).await.unwrap();
+            }
+            state.write_raw(&[(b"data/auto", b"due")]);
+        })
+    })
+    .await;
     let (events, mut receiver) = mpsc::channel(256);
     let mut config = options(dir.path());
     config.snapshot_every = 32;
     let mut node = Node::open_with_transport(config, events, Some(BTreeMap::new()))
         .await
         .unwrap();
+    assert_eq!(node.state.applied, 32);
+    assert!(node.checkpoints.automatic_due(node.checkpointable(), 0));
+    let mut replied = false;
     let (tx, mut reply) = oneshot::channel();
     node.handle(Event::Checkpoint(tx), &mut vec![])
         .await
@@ -349,21 +361,27 @@ async fn future_checkpoint_and_automatic_checkpoints_do_not_stop_apply() {
             node.handle(event, &mut vec![]).await.unwrap();
         }
         node.finish_checkpoint_waiters().unwrap();
-        if let Ok(result) = reply.try_recv() {
-            assert_eq!(result.unwrap()["snapshot_index"], 100);
-            assert_eq!(node.state.applied, 100);
+        // A follower with no leader publishes no checkpoint. The manual checkpoint completes once
+        // apply reaches the commit index.
+        if !replied {
+            if let Ok(result) = reply.try_recv() {
+                assert_eq!(result.unwrap()["applied_index"], 100);
+                assert_eq!(node.state.applied, 100);
+                replied = true;
+            }
+        }
+        // The due automatic checkpoint then records the base.
+        if replied && node.raw.store().snapshot_index() == 32 {
             return;
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    panic!("checkpoint blocked state apply");
+    panic!("checkpoint blocked state apply, or the automatic checkpoint did not run");
 }
 
 #[tokio::test]
-#[ignore = "see #149"]
 async fn received_snapshot_fences_an_older_batch_and_later_entries() {
     let dir = tempfile::tempdir().unwrap();
-    let source = tempfile::tempdir().unwrap();
     // Two older batches wait in the apply queue when the snapshot arrives.
     let seeded = apply::APPLY_ENTRIES + 32;
     seed_log(dir.path(), seeded);
@@ -376,10 +394,6 @@ async fn received_snapshot_fences_an_older_batch_and_later_entries() {
         node.apply.targets().collect::<Vec<_>>(),
         [apply::APPLY_ENTRIES, seeded]
     );
-    let mut state = StateMachine::open_test(source.path()).await.unwrap();
-    for index in 1..200 {
-        state.apply(index, None).await.unwrap();
-    }
     let command = |value: &str| Command {
         id: value.into(),
         request: Request {
@@ -389,18 +403,20 @@ async fn received_snapshot_fences_an_older_batch_and_later_entries() {
             }],
         },
     };
-    state.apply(200, Some(&command("snapshot"))).await.unwrap();
-    let mut snapshot = Snapshot::default();
-    snapshot.mut_metadata().index = 200;
-    snapshot.mut_metadata().term = 2;
-    snapshot.mut_metadata().mut_conf_state().voters = vec![1, 2, 3];
-    snapshot.data = state.snapshot_data().await.unwrap();
-    let mut message = Message::default();
-    message.set_msg_type(MessageType::MsgSnapshot);
-    message.from = 2;
-    message.to = 1;
-    message.term = 2;
-    message.set_snapshot(snapshot);
+    let snapshot = command("snapshot");
+    let (id, row) = super::schedule::pause_tests::publish_base(dir.path(), |state| {
+        Box::pin(async move {
+            // The snapshot has term 2.
+            state.entry_term = 2;
+            for index in 2..200 {
+                state.apply(index, None).await.unwrap();
+            }
+            state.apply(200, Some(&snapshot)).await.unwrap();
+        })
+    })
+    .await;
+    node.shared_source().receive(id).await.unwrap();
+    let message = super::schedule::pause_tests::view_snapshot(id, row, 200, 2);
     node.raw.step(message).unwrap();
     node.drive_ready().await.unwrap();
     node.drain_log().await.unwrap();
@@ -2551,35 +2567,25 @@ async fn only_a_lone_voter_leads_before_its_first_event() {
 /// record is already there. The follower then stores nothing, stays live, clears its request,
 /// and takes the next append.
 #[tokio::test]
-#[ignore = "see #149"]
 async fn an_equal_index_snapshot_clears_the_request_and_keeps_the_log() {
     let dir = tempfile::tempdir().unwrap();
     seed_log(dir.path(), 20);
-    let (events, mut receiver) = mpsc::channel(256);
+    let (events, _) = mpsc::channel(256);
     let mut node = Node::open_with_transport(options(dir.path()), events, Some(BTreeMap::new()))
         .await
         .unwrap();
-    let (tx, mut reply) = oneshot::channel();
-    node.handle(Event::Checkpoint(tx), &mut vec![])
-        .await
-        .unwrap();
-    for _ in 0..1000 {
-        node.drive_ready().await.unwrap();
-        node.drain_log().await.unwrap();
-        if let Some(completed) = node.worker.step().await.unwrap() {
-            node.complete_apply(completed).unwrap();
-        }
-        while let Ok(event) = receiver.try_recv() {
-            node.handle(event, &mut vec![]).await.unwrap();
-        }
-        node.finish_checkpoint_waiters().unwrap();
-        if reply.try_recv().is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-    let record = node.raw.store().recovery_snapshot().clone();
-    assert_eq!(record.get_metadata().index, 20);
+    node.drive_ready().await.unwrap();
+    node.drain_apply().await.unwrap();
+    assert_eq!(node.state.applied, 20);
+    let (id, row) = super::schedule::pause_tests::publish_base(dir.path(), |state| {
+        Box::pin(async move {
+            for index in 2..=20 {
+                state.apply(index, None).await.unwrap();
+            }
+        })
+    })
+    .await;
+    let record = super::schedule::pause_tests::view_snapshot(id, row, 20, 1).take_snapshot();
     let message = |kind: MessageType| Message {
         msg_type: kind as i32,
         from: 2,
@@ -2588,15 +2594,20 @@ async fn an_equal_index_snapshot_clears_the_request_and_keeps_the_log() {
         ..Default::default()
     };
     node.step_peer(message(MessageType::MsgHeartbeat)).unwrap();
-    node.raw.request_snapshot().unwrap();
-    assert_eq!(node.raw.raft.pending_request_snapshot, 20);
-    let mut install = message(MessageType::MsgSnapshot);
-    install.set_snapshot(record.clone());
-    node.step_peer(install).unwrap();
-    node.drive_ready().await.unwrap();
-    node.drain_log().await.unwrap();
-    assert_eq!(node.raw.raft.pending_request_snapshot, 0);
-    assert_eq!(node.raw.store().recovery_snapshot(), &record);
+    // The first requested snapshot at the commit index stores the record. The second finds it.
+    for stored in [false, true] {
+        node.shared_source().receive(id).await.unwrap();
+        node.raw.request_snapshot().unwrap();
+        assert_eq!(node.raw.raft.pending_request_snapshot, 20);
+        let mut install = message(MessageType::MsgSnapshot);
+        install.set_snapshot(record.clone());
+        node.step_peer(install).unwrap();
+        node.drive_ready().await.unwrap();
+        node.drain_log().await.unwrap();
+        node.drain_apply().await.unwrap();
+        assert_eq!(node.raw.raft.pending_request_snapshot, 0, "stored {stored}");
+        assert_eq!(node.raw.store().recovery_snapshot(), &record);
+    }
     let mut append = message(MessageType::MsgAppend);
     append.index = 20;
     append.log_term = 1;
