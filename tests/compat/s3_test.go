@@ -44,19 +44,29 @@ func (p *s3Proxy) clear() { p.mu.Lock(); p.mode = ""; p.mu.Unlock() }
 func (p *s3Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.mu.Lock()
 	mode, entered, release := p.mode, p.entered, p.release
-	matched := r.Method == "PUT" && strings.HasSuffix(r.URL.Path, ".sst")
-	if mode == "get" {
+	// "get" fails every read, and "get-sst" fails only SST reads. The other modes act on SST
+	// uploads.
+	sst := strings.HasSuffix(r.URL.Path, ".sst")
+	matched := r.Method == "PUT" && sst
+	switch mode {
+	case "get":
 		matched = r.Method == "GET"
+	case "get-sst":
+		matched = r.Method == "GET" && sst
 	}
 	if matched && (mode == "pause" || mode == "lost-reply") {
 		p.mode = ""
 	}
 	p.mu.Unlock()
-	if matched && mode != "" {
+	signal := func() {
 		select {
 		case entered <- struct{}{}:
 		default:
 		}
+	}
+	// A lost reply signals only after the store accepted the upload.
+	if matched && mode != "" && mode != "lost-reply" {
+		signal()
 		switch mode {
 		case "pause":
 			select {
@@ -64,7 +74,7 @@ func (p *s3Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			case <-r.Context().Done():
 				return
 			}
-		case "put", "get":
+		case "put", "get", "get-sst":
 			w.Header().Set("Content-Type", "application/xml")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			fmt.Fprint(w, "<Error><Code>ServiceUnavailable</Code></Error>")
@@ -82,6 +92,7 @@ func (p *s3Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer response.Body.Close()
 	if matched && mode == "lost-reply" && response.StatusCode/100 == 2 {
 		io.Copy(io.Discard, response.Body)
+		signal()
 		w.Header().Set("Content-Type", "application/xml")
 		w.WriteHeader(503)
 		fmt.Fprint(w, "<Error><Code>ServiceUnavailable</Code></Error>")
@@ -142,6 +153,10 @@ func TestS3Recovery(t *testing.T) {
 	write(leader, leader%3+1, "anchor", "acknowledged")
 	t.Run("delayed-upload-keeps-raft-active", func(t *testing.T) {
 		leader := c.leader()
+		// More than one `--snapshot-every` interval of writes makes a log truncation due.
+		for i := 0; i < 20; i++ {
+			write(leader, leader%3+1, "setup", fmt.Sprint(i))
+		}
 		before, err := c.http(leader, "/status", nil)
 		require.NoError(t, err)
 		entered, release := proxies[leader].arm("pause")
@@ -158,6 +173,11 @@ func TestS3Recovery(t *testing.T) {
 		require.Equal(t, before["first_log_index"], current["first_log_index"])
 		close(release)
 		require.NoError(t, <-done)
+		// After the upload, the base passes the writes, and the log truncates through them.
+		require.Eventually(t, func() bool {
+			state, err := c.http(leader, "/status", nil)
+			return err == nil && state["snapshot_index"].(float64) >= before["applied_index"].(float64)
+		}, 10*time.Second, 50*time.Millisecond, "the leader did not truncate its log after the upload")
 		check()
 	})
 	t.Run("lost-upload-response", func(t *testing.T) {
@@ -170,6 +190,10 @@ func TestS3Recovery(t *testing.T) {
 		c.start(leader)
 		c.waitReady()
 		check()
+		result := mustCall(t, client(t, []string{c.addresses[leader-1]}),
+			clientv3.OpGet("lost-reply", clientv3.WithSerializable())).(*pb.RangeResponse)
+		require.Len(t, result.Kvs, 1)
+		require.Equal(t, "committed", string(result.Kvs[0].Value))
 	})
 	t.Run("upload-outage-crash-and-recovery", func(t *testing.T) {
 		leader := c.leader()
@@ -228,7 +252,7 @@ func TestS3Recovery(t *testing.T) {
 		c.truncateLog(leader, stale["applied_index"].(float64))
 		// The follower cannot open the checkpoint that the snapshot names. It must keep its state
 		// and take the snapshot again after the outage.
-		entered, _ := proxies[follower].arm("get")
+		entered, _ := proxies[follower].arm("get-sst")
 		c.cutOff(follower, false)
 		waitS3Fault(t, entered)
 		require.Never(t, func() bool {

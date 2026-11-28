@@ -1,5 +1,5 @@
 {
-  "created_at": "2026-11-28T20:12:03.793358+00:00",
+  "created_at": "2026-11-28T20:16:55.653150+00:00",
   "binary_sha256": "e919ce64fa925a15e621131e0e2db44e5ddccc100e4d87ebc5e12d9df08d82e3",
   "reference_etcd": "3.6.5",
   "client": "go.etcd.io/etcd/client/v3 v3.6.5",
@@ -25,37 +25,37 @@
     {
       "name": "TestS3Recovery/delayed-upload-keeps-raft-active",
       "result": "pass",
-      "seconds": 0.14
+      "seconds": 0.37
     },
     {
       "name": "TestS3Recovery/lost-upload-response",
       "result": "pass",
-      "seconds": 1.06
+      "seconds": 1.03
     },
     {
       "name": "TestS3Recovery/upload-outage-crash-and-recovery",
       "result": "pass",
-      "seconds": 1.21
+      "seconds": 1.58
     },
     {
       "name": "TestS3Recovery/read-outage-at-restart",
       "result": "pass",
-      "seconds": 0.06
+      "seconds": 0.09
     },
     {
       "name": "TestS3Recovery/read-outage-during-snapshot-install",
       "result": "pass",
-      "seconds": 6.25
+      "seconds": 6.3
     },
     {
       "name": "TestS3Recovery/full-restart",
       "result": "pass",
-      "seconds": 1.47
+      "seconds": 1.24
     },
     {
       "name": "TestS3Recovery",
       "result": "pass",
-      "seconds": 11.37
+      "seconds": 11.94
     }
   ],
   "object_store": {
