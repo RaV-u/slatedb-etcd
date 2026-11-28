@@ -1052,7 +1052,7 @@ impl Node {
                     committed: self.raw.raft.raft_log.committed,
                     applied: self.state.applied,
                     pending: self.pending.len(),
-                    quota: self.state.quota_bytes,
+                    quota: self.gauge_quota(),
                     quota_mismatch: self.state.quota_mismatch,
                     usage: self.state.usage,
                     warning_bytes: self.warning_bytes(),

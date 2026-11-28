@@ -199,24 +199,24 @@ func TestNativeSnapshotRestore(t *testing.T) {
 	value, err = root.Get(ctx, "restore")
 	require.NoError(t, err)
 	require.Equal(t, "saved", string(value.Kvs[0].Value))
+	// A running member locks its Raft log. A restore opens that log first, so the member stops.
+	restored.stop(1)
 	for _, test := range []struct{ name, path, dir, errorText string }{
 		{"existing-directory", file, filepath.Join(restored.root, "node-1"), "empty data directory"},
 		{"bad-checksum", filepath.Join(t.TempDir(), "bad.snapshot"), filepath.Join(t.TempDir(), "fresh"), "checksum mismatch"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if test.name == "existing-directory" {
-				// A shared restore opens the Raft log of the directory before it checks that the
-				// directory is empty. The open fails first, with another error.
-				t.Skip("a shared restore refuses an existing directory with another error")
-			}
 			if test.name == "bad-checksum" {
 				damaged := append([]byte(nil), data...)
 				damaged[0] ^= 1
 				require.NoError(t, os.WriteFile(test.path, damaged, 0600))
 			}
 			endpoint := address(t)
+			// The member and cluster flags match the directory, so only its Raft log refuses it.
 			args := append([]string{"--id", "1", "--listen", endpoint, "--peer", "1=" + endpoint,
-				"--dir", test.dir, "--restore-snapshot", test.path}, restored.storeArgs...)
+				"--peer", "2=" + restored.addresses[1], "--peer", "3=" + restored.addresses[2],
+				"--dir", test.dir, "--cluster-id", filepath.Base(restored.root),
+				"--restore-snapshot", test.path}, restored.storeArgs...)
 			output, err := exec.Command(source.binary, args...).CombinedOutput()
 			require.Error(t, err)
 			require.Contains(t, string(output), test.errorText)

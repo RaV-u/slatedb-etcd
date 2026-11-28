@@ -22,6 +22,16 @@ impl Node {
         }
     }
 
+    /// The `etcd_server_quota_backend_bytes` gauge. Like etcd, it is the effective flag value, so
+    /// a disabled quota shows its negative flag. A claim that differs from the flag sets it.
+    pub(super) fn gauge_quota(&self) -> i64 {
+        if self.state.quota_mismatch {
+            self.state.quota_bytes
+        } else {
+            self.options.effective_quota()
+        }
+    }
+
     pub(super) fn move_leader(
         &mut self,
         target: u64,
