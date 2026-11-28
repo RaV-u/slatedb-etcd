@@ -30,14 +30,22 @@ func TestFailpointRecovery(t *testing.T) {
 	}
 	for _, point := range points {
 		t.Run(point, func(t *testing.T) {
-			// These cases need a deterministic snapshot or checkpoint trigger in shared state mode.
-			if strings.HasPrefix(point, "snapshot-") || strings.HasPrefix(point, "checkpoint-") {
-				t.Skip("needs a shared hook; see #149 TestFailpointRecovery")
+			// A cut-off follower that gets a snapshot reaches the snapshot hooks and the file hooks
+			// of the received record. A leader that truncates its log reaches the other checkpoint
+			// hooks. Both need a log truncation. See truncateLog.
+			install := strings.HasPrefix(point, "snapshot-") ||
+				point == "checkpoint-after-file-sync" || point == "checkpoint-file-before-reference"
+			truncate := strings.HasPrefix(point, "checkpoint-") && !install
+			var c *cluster
+			if install || truncate {
+				c = newClusterConfigured(t, 3, func(c *cluster) { c.snapshotEvery = 10 },
+					"--snapshot-min-bytes", "0")
+			} else {
+				c = newCluster(t)
 			}
-			c := newCluster(t)
 			leader := c.leader()
 			target := leader%3 + 1
-			if point == "raft-before-leader-send" || point == "apply-after-early-reply" {
+			if point == "raft-before-leader-send" || point == "apply-after-early-reply" || truncate {
 				target = leader
 			}
 			api := client(t, []string{c.addresses[leader-1]})
@@ -59,18 +67,37 @@ func TestFailpointRecovery(t *testing.T) {
 			defer cancel()
 			batched := map[string]int64{}
 			var priorRevision int64
+			// The last acknowledged write of the install and truncation cases.
+			var later string
+			var laterRevision int64
 			const priorValue = "\x00\xffbefore"
-			if strings.HasPrefix(point, "snapshot-") {
-				c.stop(target)
-				for i := 0; i < 8; i++ {
-					mustCall(t, api, clientv3.OpPut("later", fmt.Sprint(i)))
+			if install {
+				c.waitReports(leader)
+				c.cutOff(target, true)
+				stale, err := c.http(target, "/status", nil)
+				require.NoError(t, err)
+				for i := 0; i < 20; i++ {
+					reply := mustCall(t, api, clientv3.OpPut("later", fmt.Sprint(i))).(*pb.PutResponse)
+					later, laterRevision = fmt.Sprint(i), reply.Header.Revision
 				}
-				for id := range c.processes {
-					_, err := c.http(id, "/checkpoint", map[string]any{})
-					require.NoError(t, err)
-				}
+				c.truncateLog(leader, stale["applied_index"].(float64))
 				require.NoError(t, os.WriteFile(trigger, []byte(point), 0600))
-				c.start(target)
+				c.cutOff(target, false)
+			} else if truncate {
+				require.NoError(t, os.WriteFile(trigger, []byte(point), 0600))
+				// An automatic checkpoint can reach the hook during these writes. The leader then
+				// crashes, and the write that it does not acknowledge fails.
+				for i := 0; i < 20; i++ {
+					reply, err := call(api, clientv3.OpPut("later", fmt.Sprint(i)))
+					if err != nil {
+						data, _ := os.ReadFile(witness)
+						require.Equal(t, point, string(data), "a write failed before the hook: %v", err)
+						break
+					}
+					later, laterRevision = fmt.Sprint(i), reply.(*pb.PutResponse).Header.Revision
+				}
+				// The leader may crash in the hook before it replies.
+				_, _ = c.http(leader, "/checkpoint", map[string]any{})
 			} else if strings.HasPrefix(point, "apply-batch-") {
 				prior := mustCall(t, api, clientv3.OpPut("batch/00", priorValue)).(*pb.PutResponse)
 				priorRevision = prior.Header.Revision
@@ -139,8 +166,6 @@ func TestFailpointRecovery(t *testing.T) {
 			} else {
 				require.NoError(t, os.WriteFile(trigger, []byte(point), 0600))
 				switch {
-				case strings.HasPrefix(point, "checkpoint-"):
-					_, _ = c.http(target, "/checkpoint", map[string]any{})
 				case strings.HasPrefix(point, "compact-"):
 					_, err := compact(api, base.Header.Revision, true)
 					require.NoError(t, err)
@@ -161,6 +186,22 @@ func TestFailpointRecovery(t *testing.T) {
 			c.start(target)
 			c.waitReady()
 			recovered := client(t, []string{c.addresses[target-1]})
+			if laterRevision != 0 {
+				// The restarted member reads its own state, once it applied that revision.
+				var got *pb.RangeResponse
+				require.Eventually(t, func() bool {
+					reply, err := call(recovered, clientv3.OpGet("later",
+						clientv3.WithRev(laterRevision), clientv3.WithSerializable()))
+					if err != nil {
+						return false
+					}
+					got = reply.(*pb.RangeResponse)
+					return true
+				}, 10*time.Second, 50*time.Millisecond, "the restarted member lost a write")
+				require.Len(t, got.Kvs, 1)
+				require.Equal(t, later, string(got.Kvs[0].Value))
+				require.Equal(t, laterRevision, got.Kvs[0].ModRevision)
+			}
 			got := mustCall(t, recovered, clientv3.OpGet("anchor")).(*pb.RangeResponse)
 			require.Len(t, got.Kvs, 1)
 			require.Equal(t, anchor, string(got.Kvs[0].Value))

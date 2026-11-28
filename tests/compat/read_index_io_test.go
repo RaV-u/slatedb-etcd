@@ -3,6 +3,7 @@ package compat
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -131,8 +132,6 @@ func TestReadIndexRejectsMinorityLeader(t *testing.T) {
 }
 
 func TestSlowLogKeepsRaftLiveAndFencesReplies(t *testing.T) {
-	// In shared state mode, `snapshot_index` stays at 0 after the checkpoint reply.
-	t.Skip("needs the shared checkpoint fields; see #149 TestSlowLogKeepsRaftLiveAndFencesReplies")
 	c := newCluster(t)
 	leader := c.leader()
 	api := client(t, []string{c.addresses[leader-1]})
@@ -159,8 +158,15 @@ func TestSlowLogKeepsRaftLiveAndFencesReplies(t *testing.T) {
 		target = state["raft_commit_index"].(float64)
 		return target > state["commit_index"].(float64)
 	}, time.Second, 10*time.Millisecond)
-	checkpoint := make(chan error, 1)
-	go func() { _, err := c.http(leader, "/checkpoint", map[string]any{}); checkpoint <- err }()
+	type reply struct {
+		state map[string]any
+		err   error
+	}
+	checkpoint := make(chan reply, 1)
+	go func() {
+		state, err := c.http(leader, "/checkpoint", map[string]any{})
+		checkpoint <- reply{state, err}
+	}()
 	read := make(chan error, 1)
 	go func() {
 		result, err := api.Get(ctx, "disk")
@@ -169,34 +175,63 @@ func TestSlowLogKeepsRaftLiveAndFencesReplies(t *testing.T) {
 		}
 		read <- err
 	}()
-	for n := 0; n < 10; n++ {
+	// No reply may come before the leader stores the entries through `target`. A reply that is
+	// already there when a status still shows them unstored came too early.
+	var replied []string
+	var writeErr, readErr error
+	var checked *reply
+	for {
+		require.NoError(t, ctx.Err(), "the delayed log sync did not finish")
+		select {
+		case writeErr = <-written:
+			replied = append(replied, "write")
+		default:
+		}
+		select {
+		case readErr = <-read:
+			replied = append(replied, "read")
+		default:
+		}
+		select {
+		case got := <-checkpoint:
+			checked = &got
+			replied = append(replied, "checkpoint")
+		default:
+		}
 		start := time.Now()
 		state, err := c.http(leader, "/status", nil)
 		require.NoError(t, err)
 		require.Less(t, time.Since(start), time.Second)
 		require.Equal(t, "Leader", state["role"])
 		require.Equal(t, before["term"], state["term"])
+		if state["last_log_index"].(float64) >= target {
+			break
+		}
 		require.Equal(t, before["applied_index"], state["applied_index"])
-		select {
-		case err := <-written:
-			t.Fatalf("write crossed the fsync barrier: %v", err)
-		default:
-		}
-		select {
-		case err := <-read:
-			t.Fatalf("read crossed the fsync barrier: %v", err)
-		default:
-		}
-		time.Sleep(150 * time.Millisecond)
+		require.Empty(t, replied, "a reply crossed the fsync barrier")
+		time.Sleep(50 * time.Millisecond)
 	}
 	logFault(t, c, leader, 0, false)
-	require.NoError(t, <-written)
-	require.NoError(t, <-read)
-	require.NoError(t, <-checkpoint)
+	if !slices.Contains(replied, "write") {
+		writeErr = <-written
+	}
+	if !slices.Contains(replied, "read") {
+		readErr = <-read
+	}
+	if checked == nil {
+		got := <-checkpoint
+		checked = &got
+	}
+	require.NoError(t, writeErr)
+	require.NoError(t, readErr)
+	require.NoError(t, checked.err)
 	after, err := c.http(leader, "/status", nil)
 	require.NoError(t, err)
 	require.Equal(t, before["term"], after["term"])
-	require.GreaterOrEqual(t, after["snapshot_index"].(float64), target)
+	// A shared checkpoint replies after it publishes a base through the delayed entries. It
+	// records no Raft snapshot.
+	shared := checked.state["shared_state"].(map[string]any)
+	require.GreaterOrEqual(t, shared["base_applied_index"].(float64), target)
 }
 
 func TestLogWriteFailureStopsNodeAndRecoversAcknowledgedState(t *testing.T) {
@@ -224,53 +259,6 @@ func TestLogWriteFailureStopsNodeAndRecoversAcknowledgedState(t *testing.T) {
 	require.Equal(t, "safe", string(result.Kvs[0].Value))
 	events := collectWatch(t, fresh, "durable-before-error", 1, clientv3.WithRev(1))
 	require.Equal(t, result.Kvs[0].ModRevision, events[0].Kv.ModRevision)
-}
-
-func TestSlowCheckpointPublicationKeepsRaftLive(t *testing.T) {
-	// The test waits for the checkpoint image in the log queue. A shared state checkpoint goes to
-	// the object store and queues no image.
-	t.Skip("a shared checkpoint queues no image; see #149 " +
-		"TestSlowCheckpointPublicationKeepsRaftLive")
-	c := newCluster(t)
-	leader := c.leader()
-	api := client(t, []string{c.addresses[leader-1]})
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	_, err := api.Put(ctx, "checkpoint-io", "value")
-	require.NoError(t, err)
-	before, err := c.http(leader, "/status", nil)
-	require.NoError(t, err)
-	logFault(t, c, leader, 2500, false)
-	checkpoint := make(chan error, 1)
-	go func() { _, err := c.http(leader, "/checkpoint", map[string]any{}); checkpoint <- err }()
-	// The image reaches the log queue only after a synced state flush and image file sync. Those
-	// fsyncs can take seconds on a busy CI disk. The checks below start once the image waits
-	// behind the delayed log sync, so a longer wait here does not shorten what they cover.
-	require.Eventually(t, func() bool {
-		state, err := c.http(leader, "/status", nil)
-		return err == nil && state["log_busy"] == true && state["queued_snapshot_bytes"].(float64) > 0
-	}, 5*time.Second, 10*time.Millisecond)
-	for n := 0; n < 10; n++ {
-		state, err := c.http(leader, "/status", nil)
-		require.NoError(t, err)
-		require.Equal(t, before["term"], state["term"])
-		require.Equal(t, "Leader", state["role"])
-		require.Equal(t, before["snapshot_index"], state["snapshot_index"])
-		select {
-		case err := <-checkpoint:
-			t.Fatalf("checkpoint replied before fsync: %v", err)
-		default:
-		}
-		time.Sleep(150 * time.Millisecond)
-	}
-	logFault(t, c, leader, 0, false)
-	require.NoError(t, <-checkpoint)
-	c.stop(leader)
-	c.start(leader)
-	recoveredLeader := c.leader()
-	result, err := client(t, []string{c.addresses[recoveredLeader-1]}).Get(ctx, "checkpoint-io")
-	require.NoError(t, err)
-	require.Equal(t, "value", string(result.Kvs[0].Value))
 }
 
 func TestQuorumPutSurvivesLeaderLossBeforeLocalSync(t *testing.T) {

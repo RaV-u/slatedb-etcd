@@ -76,9 +76,10 @@ The four values add up to `etcd_mvcc_db_total_size_in_use_in_bytes`.
 The member also logs one warning when usage reaches the threshold.
 The log clears when usage falls below 95% of the threshold. Both gauges are absent when the
 quota or the warning is off.
-The quota gauge reports the quota that apply uses: the quota of the cluster claim. With a flag of
-zero at the first start it is 2 GiB, as in etcd. A gauge value of zero means that quota
-enforcement is off. Maintenance Status returns the configured value, as etcd does, unless
+The quota gauge reports the effective flag value, as etcd does. A flag of zero gives 2 GiB, and a
+negative flag shows its negative value when the cluster claim also disables the quota. When the
+cluster quota differs from the flag, the gauge reports the cluster quota. Then zero means that
+quota enforcement is off. Maintenance Status returns the configured value, as etcd does, unless
 the cluster quota differs from it.
 
 The Raft owner snapshots local state for a scrape. The HTTP task reads the manifest.
