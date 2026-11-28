@@ -237,10 +237,10 @@ func TestWatchCompactionUsesLocalApply(t *testing.T) {
 }
 
 func TestWatchLeaseRestartAndSnapshot(t *testing.T) {
-	// In shared state mode a restarted member adopts the newest shared checkpoint when it starts,
-	// so it installs no Raft snapshot.
-	t.Skip("needs a shared restart and pause shape; see #149 TestWatchLeaseRestartAndSnapshot")
-	c := newCluster(t)
+	// A restarted member adopts the shared base and installs no snapshot, so the lagging member
+	// keeps running, cut off.
+	c := newClusterConfigured(t, 3, func(c *cluster) { c.snapshotEvery = 1 },
+		"--snapshot-min-bytes", "0")
 	api := client(t, c.addresses)
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
@@ -249,18 +249,24 @@ func TestWatchLeaseRestartAndSnapshot(t *testing.T) {
 	txn, err := api.Txn(ctx).Then(clientv3.OpPut("leased/a", "a", clientv3.WithLease(grant.ID)),
 		clientv3.OpPut("leased/b", "b", clientv3.WithLease(grant.ID))).Commit()
 	require.NoError(t, err)
-	lagging := c.leader()%3 + 1
-	c.stop(lagging)
-	_, err = api.Put(ctx, "leased/a", "updated", clientv3.WithIgnoreLease())
+	leader := c.leader()
+	lagging := leader%3 + 1
+	c.waitReports(leader)
+	c.cutOff(lagging, true)
+	stale, err := c.http(lagging, "/status", nil)
 	require.NoError(t, err)
-	for id := range c.processes {
-		_, err = c.http(id, "/checkpoint", map[string]any{})
-		require.NoError(t, err)
-	}
-	c.start(lagging)
+	// The cut-off member cannot serve a client, so these writes go to the leader. The second
+	// moves the base more than one interval above the cut-off member.
+	writer := client(t, []string{c.addresses[leader-1]})
+	_, err = writer.Put(ctx, "leased/a", "updated", clientv3.WithIgnoreLease())
+	require.NoError(t, err)
+	_, err = writer.Put(ctx, "unrelated", "value")
+	require.NoError(t, err)
+	c.truncateLog(leader, stale["applied_index"].(float64))
+	c.cutOff(lagging, false)
 	require.Eventually(t, func() bool {
 		status, err := c.http(lagging, "/status", nil)
-		return err == nil && status["installed_snapshots"].(float64) > 0
+		return err == nil && status["installed_snapshots"].(float64) > stale["installed_snapshots"].(float64)
 	}, 10*time.Second, 50*time.Millisecond, "follower did not install a snapshot")
 	follower := client(t, []string{c.addresses[lagging-1]})
 	events := collectWatch(t, follower, "leased/", 3, clientv3.WithPrefix(), clientv3.WithRev(txn.Header.Revision), clientv3.WithPrevKV())
