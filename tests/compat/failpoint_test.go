@@ -67,6 +67,9 @@ func TestFailpointRecovery(t *testing.T) {
 			defer cancel()
 			batched := map[string]int64{}
 			var priorRevision int64
+			// The last acknowledged write of the install and truncation cases.
+			var later string
+			var laterRevision int64
 			const priorValue = "\x00\xffbefore"
 			if install {
 				c.waitReports(leader)
@@ -74,15 +77,24 @@ func TestFailpointRecovery(t *testing.T) {
 				stale, err := c.http(target, "/status", nil)
 				require.NoError(t, err)
 				for i := 0; i < 20; i++ {
-					mustCall(t, api, clientv3.OpPut("later", fmt.Sprint(i)))
+					reply := mustCall(t, api, clientv3.OpPut("later", fmt.Sprint(i))).(*pb.PutResponse)
+					later, laterRevision = fmt.Sprint(i), reply.Header.Revision
 				}
 				c.truncateLog(leader, stale["applied_index"].(float64))
 				require.NoError(t, os.WriteFile(trigger, []byte(point), 0600))
 				c.cutOff(target, false)
 			} else if truncate {
 				require.NoError(t, os.WriteFile(trigger, []byte(point), 0600))
+				// An automatic checkpoint can reach the hook during these writes. The leader then
+				// crashes, and the write that it does not acknowledge fails.
 				for i := 0; i < 20; i++ {
-					mustCall(t, api, clientv3.OpPut("later", fmt.Sprint(i)))
+					reply, err := call(api, clientv3.OpPut("later", fmt.Sprint(i)))
+					if err != nil {
+						data, _ := os.ReadFile(witness)
+						require.Equal(t, point, string(data), "a write failed before the hook: %v", err)
+						break
+					}
+					later, laterRevision = fmt.Sprint(i), reply.(*pb.PutResponse).Header.Revision
 				}
 				// The leader may crash in the hook before it replies.
 				_, _ = c.http(leader, "/checkpoint", map[string]any{})
@@ -174,6 +186,22 @@ func TestFailpointRecovery(t *testing.T) {
 			c.start(target)
 			c.waitReady()
 			recovered := client(t, []string{c.addresses[target-1]})
+			if laterRevision != 0 {
+				// The restarted member reads its own state, once it applied that revision.
+				var got *pb.RangeResponse
+				require.Eventually(t, func() bool {
+					reply, err := call(recovered, clientv3.OpGet("later",
+						clientv3.WithRev(laterRevision), clientv3.WithSerializable()))
+					if err != nil {
+						return false
+					}
+					got = reply.(*pb.RangeResponse)
+					return true
+				}, 10*time.Second, 50*time.Millisecond, "the restarted member lost a write")
+				require.Len(t, got.Kvs, 1)
+				require.Equal(t, later, string(got.Kvs[0].Value))
+				require.Equal(t, laterRevision, got.Kvs[0].ModRevision)
+			}
 			got := mustCall(t, recovered, clientv3.OpGet("anchor")).(*pb.RangeResponse)
 			require.Len(t, got.Kvs, 1)
 			require.Equal(t, anchor, string(got.Kvs[0].Value))

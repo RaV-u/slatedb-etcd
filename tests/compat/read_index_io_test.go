@@ -3,6 +3,7 @@ package compat
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -157,8 +158,15 @@ func TestSlowLogKeepsRaftLiveAndFencesReplies(t *testing.T) {
 		target = state["raft_commit_index"].(float64)
 		return target > state["commit_index"].(float64)
 	}, time.Second, 10*time.Millisecond)
-	checkpoint := make(chan error, 1)
-	go func() { _, err := c.http(leader, "/checkpoint", map[string]any{}); checkpoint <- err }()
+	type reply struct {
+		state map[string]any
+		err   error
+	}
+	checkpoint := make(chan reply, 1)
+	go func() {
+		state, err := c.http(leader, "/checkpoint", map[string]any{})
+		checkpoint <- reply{state, err}
+	}()
 	read := make(chan error, 1)
 	go func() {
 		result, err := api.Get(ctx, "disk")
@@ -167,35 +175,62 @@ func TestSlowLogKeepsRaftLiveAndFencesReplies(t *testing.T) {
 		}
 		read <- err
 	}()
-	for n := 0; n < 10; n++ {
+	// No reply may come before the leader stores the entries through `target`. A reply that is
+	// already there when a status still shows them unstored came too early.
+	var replied []string
+	var writeErr, readErr error
+	var checked *reply
+	for {
+		require.NoError(t, ctx.Err(), "the delayed log sync did not finish")
+		select {
+		case writeErr = <-written:
+			replied = append(replied, "write")
+		default:
+		}
+		select {
+		case readErr = <-read:
+			replied = append(replied, "read")
+		default:
+		}
+		select {
+		case got := <-checkpoint:
+			checked = &got
+			replied = append(replied, "checkpoint")
+		default:
+		}
 		start := time.Now()
 		state, err := c.http(leader, "/status", nil)
 		require.NoError(t, err)
 		require.Less(t, time.Since(start), time.Second)
 		require.Equal(t, "Leader", state["role"])
 		require.Equal(t, before["term"], state["term"])
+		if state["last_log_index"].(float64) >= target {
+			break
+		}
 		require.Equal(t, before["applied_index"], state["applied_index"])
-		select {
-		case err := <-written:
-			t.Fatalf("write crossed the fsync barrier: %v", err)
-		default:
-		}
-		select {
-		case err := <-read:
-			t.Fatalf("read crossed the fsync barrier: %v", err)
-		default:
-		}
-		time.Sleep(150 * time.Millisecond)
+		require.Empty(t, replied, "a reply crossed the fsync barrier")
+		time.Sleep(50 * time.Millisecond)
 	}
 	logFault(t, c, leader, 0, false)
-	require.NoError(t, <-written)
-	require.NoError(t, <-read)
-	require.NoError(t, <-checkpoint)
+	if !slices.Contains(replied, "write") {
+		writeErr = <-written
+	}
+	if !slices.Contains(replied, "read") {
+		readErr = <-read
+	}
+	if checked == nil {
+		got := <-checkpoint
+		checked = &got
+	}
+	require.NoError(t, writeErr)
+	require.NoError(t, readErr)
+	require.NoError(t, checked.err)
 	after, err := c.http(leader, "/status", nil)
 	require.NoError(t, err)
 	require.Equal(t, before["term"], after["term"])
-	// A shared checkpoint publishes a base. It records no Raft snapshot.
-	shared := after["shared_state"].(map[string]any)
+	// A shared checkpoint replies after it publishes a base through the delayed entries. It
+	// records no Raft snapshot.
+	shared := checked.state["shared_state"].(map[string]any)
 	require.GreaterOrEqual(t, shared["base_applied_index"].(float64), target)
 }
 
