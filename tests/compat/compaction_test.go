@@ -129,10 +129,10 @@ func TestDifferentialCompaction(t *testing.T) {
 }
 
 func TestCompactionRecovery(t *testing.T) {
-	// In shared state mode a restarted member adopts the newest shared checkpoint when it starts,
-	// so it installs no Raft snapshot.
-	t.Skip("needs a shared restart and pause shape; see #149 TestCompactionRecovery")
-	c := newCluster(t)
+	// A restarted member adopts the shared base and installs no snapshot, so the lagging member
+	// keeps running, cut off.
+	c := newClusterConfigured(t, 3, func(c *cluster) { c.snapshotEvery = 1 },
+		"--snapshot-min-bytes", "0")
 	clients := make([]*clientv3.Client, 3)
 	for i, addr := range c.addresses {
 		clients[i] = client(t, []string{addr})
@@ -142,7 +142,12 @@ func TestCompactionRecovery(t *testing.T) {
 	mustCall(t, clients[leader-1], clientv3.OpPut("stable", "anchor"))
 	old := mustCall(t, clients[leader-1], clientv3.OpPut("key", "first")).(*pb.PutResponse).Header.Revision
 	boundary := mustCall(t, clients[leader-1], clientv3.OpPut("key", "second")).(*pb.PutResponse).Header.Revision
-	c.stop(lagging)
+	c.waitReports(leader)
+	c.cutOff(lagging, true)
+	stale, err := c.http(lagging, "/status", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := compact(clients[leader-1], boundary, false); err != nil {
 		t.Fatal(err)
 	}
@@ -175,23 +180,26 @@ func TestCompactionRecovery(t *testing.T) {
 			t.Fatalf("Node %d lost retained history: %v", id, got)
 		}
 	}
-	// Kill all live nodes before an explicit SlateDB flush or checkpoint.
-	for id := range c.processes {
-		c.stop(id)
+	// Kill the other members before an explicit SlateDB flush or checkpoint.
+	for id := 1; id <= 3; id++ {
+		if id != lagging {
+			c.stop(id)
+		}
 	}
 	for id := 1; id <= 3; id++ {
 		if id != lagging {
 			c.start(id)
 		}
 	}
+	c.cutOff(lagging, true)
 	leader = c.leader()
 	for id := range c.processes {
-		check(id)
-		if _, err := c.http(id, "/checkpoint", map[string]any{}); err != nil {
-			t.Fatal(err)
+		if id != lagging {
+			check(id)
 		}
 	}
-	c.start(lagging)
+	c.truncateLog(leader, stale["applied_index"].(float64))
+	c.cutOff(lagging, false)
 	installed := false
 	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {
 		s, err := c.http(lagging, "/status", nil)

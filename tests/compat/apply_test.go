@@ -138,39 +138,26 @@ func TestCommittedApplyBacklogSurvivesRestart(t *testing.T) {
 }
 
 func TestSnapshotApplyKeepsPeerReplicationLive(t *testing.T) {
-	// In shared state mode the lagging follower installed a snapshot record in 2 of 3 runs. In the
-	// third, it did not reach `snapshot_index > applied_index` in time.
-	t.Skip("needs a deterministic snapshot trigger; see #149 " +
-		"TestSnapshotApplyKeepsPeerReplicationLive")
-	c := newCluster(t)
+	// A restarted member adopts the shared base and installs no snapshot, so the lagging member
+	// keeps running, cut off.
+	c := newClusterConfigured(t, 3, func(c *cluster) { c.snapshotEvery = 10 },
+		"--snapshot-min-bytes", "0")
 	leader := c.leader()
 	lagging := leader%3 + 1
 	api := client(t, []string{c.addresses[leader-1]})
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	for id := range c.processes {
-		if id != lagging {
-			_, err := c.http(id, "/debug/partition", map[string]any{"blocked": []int{lagging}})
-			require.NoError(t, err)
-		}
-	}
-	c.stop(lagging)
+	c.waitReports(leader)
+	c.cutOff(lagging, true)
+	stale, err := c.http(lagging, "/status", nil)
+	require.NoError(t, err)
 	for n := 0; n < 40; n++ {
 		_, err := api.Put(ctx, "snapshot-apply", fmt.Sprint(n))
 		require.NoError(t, err)
 	}
-	for id := range c.processes {
-		_, err := c.http(id, "/checkpoint", map[string]any{})
-		require.NoError(t, err)
-	}
-	c.start(lagging)
-	require.Eventually(t, func() bool { _, err := c.http(lagging, "/status", nil); return err == nil },
-		3*time.Second, 10*time.Millisecond)
+	c.truncateLog(leader, stale["applied_index"].(float64))
 	applyDelay(t, c, lagging, 2500)
-	for id := range c.processes {
-		_, err := c.http(id, "/debug/partition", map[string]any{"blocked": []int{}})
-		require.NoError(t, err)
-	}
+	c.cutOff(lagging, false)
 	require.Eventually(t, func() bool {
 		state, err := c.http(lagging, "/status", nil)
 		return err == nil && state["snapshot_index"].(float64) > state["applied_index"].(float64)

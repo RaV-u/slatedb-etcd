@@ -187,20 +187,33 @@ def run_tests(cluster, checks):
     passed("all_processes_sigkill_and_wal_replay",
            recovered_from={node: cluster.status(node)["recovered_from_index"] for node in cluster.ports})
 
-    # Keep one follower offline while the other two write and checkpoint. Shared state mode moves
-    # no `snapshot_index` here, and the follower can catch up from the log or adopt a base. The
-    # log truncation and snapshot install checks wait for a shared install check. See #149
-    # `harness.py test`.
+    # Cut one running follower off while the leader writes. A shared member that restarts adopts
+    # the shared base, so only a running member that the leader cut off needs a snapshot. The
+    # leader sends it one only after that member reported its process (a `ViewAck`, every 5 s).
     lagging = next(node for node in cluster.ports if node != leader)
-    cluster.stop(lagging)
+    eventually(lambda: cluster.status(leader)["shared_state"]["writer"]["reports"] >= len(cluster.ports),
+               "a report of every member", timeout=15)
+    cluster.partition(lagging, True)
+    stale = cluster.status(lagging)
+    before = request(cluster.ports[leader], "/debug/log-stats")
     for index in range(512):
         cluster.put(leader, f"gc/{index % 16}", f"{index}:" + "x" * 4096)
     cluster.put(leader, "snapshot-marker", "caught-up")
-    for node in cluster.processes:
-        cluster.checkpoint(node)
-    cluster.start(lagging)
+    cluster.checkpoint(leader)
+
+    def truncated():
+        status = cluster.status(leader)
+        return status if status["snapshot_index"] > stale["applied_index"] else None
+
+    after = eventually(truncated, "the leader truncates the log of the cut-off follower")
+    assert after["first_log_index"] == after["snapshot_index"] + 1
+    after["log"] = request(cluster.ports[leader], "/debug/log-stats")
+    removed = set(before["files"]) - set(after["log"]["files"])
+    assert removed, f"No physical Raft files reclaimed: {before} -> {after['log']}"
+    cluster.partition(lagging, False)
     cluster.converged("snapshot-marker", "caught-up")
     assert cluster.local(lagging, "gc/15") == "511:" + "x" * 4096
+    assert cluster.status(lagging)["installed_snapshots"] > 0
     passed("lagging_follower_catchup", lagging_node=lagging)
 
     # Restart every member after the checkpoints.
@@ -350,10 +363,13 @@ def main():
     assert args.requests > 0 and all(c > 0 for c in args.concurrency)
     root = Path(tempfile.mkdtemp(prefix="slatedb-raft-poc-"))
     print(f"Run directory: {root}", flush=True)
-    # In tests, small log files let the log truncation check reclaim whole files.
+    # In tests, small log files let the log truncation check reclaim whole files, and a shared
+    # leader truncates its log only with a positive `--snapshot-every` and no byte minimum.
     # Only tests use the fault routes; bench mode must also run binaries that predate the flag.
-    extra = (["--log-file-bytes", str(256 * 1024), "--enable-fault-controls"]
-             if args.mode == "test" else [])
+    extra = (["--log-file-bytes", str(256 * 1024), "--snapshot-min-bytes", "0",
+              "--enable-fault-controls"] if args.mode == "test" else [])
+    if args.mode == "test" and args.snapshot_every == 0:
+        args.snapshot_every = 64
     # The three members run in shared state mode on one RustFS server. A failed start must not
     # leave an earlier passed report.
     with shared_store(args.output or root / "report.json", {"mode": args.mode}) as store:

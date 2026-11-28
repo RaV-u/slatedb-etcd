@@ -261,6 +261,75 @@ func (c *cluster) http(id int, path string, body any) (map[string]any, error) {
 	return result, err
 }
 
+// waitReports waits until the leader holds a `ViewAck` report of every member. A member reports
+// every 5 s. Without its report, the leader sends that member no snapshot that it would install
+// above its checkpoint row.
+func (c *cluster) waitReports(leader int) {
+	c.t.Helper()
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {
+		s, err := c.http(leader, "/status", nil)
+		if err == nil {
+			writer := s["shared_state"].(map[string]any)["writer"].(map[string]any)
+			if writer["reports"].(float64) >= float64(len(c.processes)) {
+				return
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	c.t.Fatalf("node %d did not get a report from every member", leader)
+}
+
+// cutOff makes id and every other member drop the traffic between them, or ends that when off
+// is false. A running member that is cut off does not read the newer shared base, as a restart
+// would. Its own block stays while it runs. A member that restarts forgets its block, so call
+// cutOff again after a restart.
+func (c *cluster) cutOff(id int, off bool) {
+	c.t.Helper()
+	for other := range c.processes {
+		blocked := []int{}
+		if off && other == id {
+			for peer := range c.processes {
+				if peer != id {
+					blocked = append(blocked, peer)
+				}
+			}
+		} else if off {
+			blocked = []int{id}
+		}
+		// A member that just started may not listen yet.
+		var err error
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+			if _, err = c.http(other, "/debug/partition", map[string]any{"blocked": blocked}); err == nil {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if err != nil {
+			c.t.Fatal(err)
+		}
+	}
+}
+
+// truncateLog publishes a checkpoint on the leader and waits until its log starts above index.
+// A member that applied only through index can then catch up only with a snapshot. A shared
+// leader truncates only with `--snapshot-every` above zero and `--snapshot-min-bytes 0`, and
+// only when the base is more than one interval above that member. It sends the snapshot only
+// after that member reported (see waitReports).
+func (c *cluster) truncateLog(leader int, index float64) {
+	c.t.Helper()
+	if _, err := c.http(leader, "/checkpoint", map[string]any{}); err != nil {
+		c.t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		s, err := c.http(leader, "/status", nil)
+		if err == nil && s["snapshot_index"].(float64) > index {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	c.t.Fatalf("node %d did not truncate its log above %v", leader, index)
+}
+
 func (c *cluster) leader() int {
 	c.t.Helper()
 	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); {
@@ -517,10 +586,10 @@ func mustCall(t *testing.T, c *clientv3.Client, op clientv3.Op) proto.Message {
 }
 
 func TestFailoverAndSnapshotRecovery(t *testing.T) {
-	// In shared state mode a restarted member adopts the newest shared checkpoint when it starts,
-	// so it installs no Raft snapshot.
-	t.Skip("needs a shared restart and pause shape; see #149 TestFailoverAndSnapshotRecovery")
-	c := newCluster(t)
+	// A restarted member adopts the shared base and installs no snapshot, so the lagging member
+	// keeps running, cut off.
+	c := newClusterConfigured(t, 3, func(c *cluster) { c.snapshotEvery = 10 },
+		"--snapshot-min-bytes", "0")
 	clients := make([]*clientv3.Client, 3)
 	for i, addr := range c.addresses {
 		clients[i] = client(t, []string{addr})
@@ -563,16 +632,17 @@ func TestFailoverAndSnapshotRecovery(t *testing.T) {
 	check(clients[leader-1], 0, "second")
 	check(clients[leader-1], first, "first")
 	lagging := leader%3 + 1
-	c.stop(lagging)
+	c.waitReports(leader)
+	c.cutOff(lagging, true)
+	stale, err := c.http(lagging, "/status", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for i := 0; i < 80; i++ {
 		mustCall(t, clients[leader-1], clientv3.OpPut("bulk", fmt.Sprintf("%d:%s", i, string(bytes.Repeat([]byte("x"), 4096)))))
 	}
-	for id := range c.processes {
-		if _, err := c.http(id, "/checkpoint", map[string]any{}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	c.start(lagging)
+	c.truncateLog(leader, stale["applied_index"].(float64))
+	c.cutOff(lagging, false)
 	installed := false
 	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {
 		s, err := c.http(lagging, "/status", nil)
