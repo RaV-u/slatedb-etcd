@@ -4,15 +4,53 @@ use super::*;
 use crate::proto::etcdserverpb::Member;
 use raft::eraftpb::{HardState, Snapshot};
 
+/// Write a shared checkpoint into the store of the member at `dir`, as a leader of its cluster
+/// would. `fill` applies entries above the seed at index 1, or above the newest checkpoint.
+/// Return the checkpoint.
+pub(in crate::node) async fn publish_base(
+    dir: &std::path::Path,
+    fill: impl for<'a> FnOnce(
+        &'a mut StateMachine,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>>,
+) -> uuid::Uuid {
+    use crate::state::shared::tests::{checkpoint, writer};
+    let mut options = crate::state::shared::tests::options();
+    options.voters = vec![1, 2, 3];
+    let store = crate::object::test_store(dir);
+    let mut state =
+        StateMachine::open_shared(store, "root", "worker-test", Default::default(), &options)
+            .await
+            .unwrap();
+    let peers = (1..=3).map(|id| (id, format!("127.0.0.1:{id}"))).collect();
+    state.members = std::sync::Arc::new(crate::cluster::Store::initial(&peers));
+    // A base records the term of its last entry. The seeded log has term 1.
+    state.entry_term = 1;
+    // A later checkpoint starts from the newest one.
+    if state.applied == 0 {
+        state.seed_for_test(1).await.unwrap();
+    }
+    fill(&mut state).await;
+    let writer = writer(&state).await;
+    let mut written = 0;
+    let base = checkpoint(&state, &writer, &mut written).await;
+    let id = base.checkpoint.unwrap();
+    drop(base);
+    writer.close().await.unwrap();
+    state.close().await.unwrap();
+    id
+}
+
 /// A member at `dir` whose stored state holds the diagnostic value `bad`, which is not UTF-8,
 /// through index 2. Its log holds entries 1 to 20 of term 1: entry 5 adds learner 4, and entry
 /// 8 reads `bad`.
 async fn held_member(dir: &std::path::Path) -> Node {
-    let mut state = StateMachine::open_test(&dir.join("objects")).await.unwrap();
-    // The direct write takes sequence number 1, so the apply marker goes to index 2.
-    state.write_raw(&[(b"data/bad", b"\xff\xfe")]);
-    state.apply(2, None).await.unwrap();
-    state.close().await.unwrap();
+    publish_base(dir, |state| {
+        Box::pin(async move {
+            // The direct write stores the rows at index 2, above the seed.
+            state.write_raw(&[(b"data/bad", b"\xff\xfe")]);
+        })
+    })
+    .await;
     let request = crate::cluster::Command::Add(Member {
         id: 4,
         peer_ur_ls: vec!["http://127.0.0.1:4".into()],
@@ -64,22 +102,34 @@ async fn held_member(dir: &std::path::Path) -> Node {
         .unwrap()
 }
 
-/// A snapshot of index 200 and term 2 from leader 2. Its members row and its ConfState hold
-/// voters 1 to 3 and no learner.
-async fn covering_snapshot(source: &std::path::Path) -> Message {
-    let mut state = StateMachine::open_test(source).await.unwrap();
-    let peers = (1..=3).map(|id| (id, format!("127.0.0.1:{id}"))).collect();
-    state.members = std::sync::Arc::new(crate::cluster::Store::initial(&peers));
-    state.seed_for_test(1).await.unwrap();
-    for index in 2..=200 {
-        state.apply(index, None).await.unwrap();
-    }
+/// A snapshot of index 200 and term 2 from leader 2, for the member `node` at `dir`. It names
+/// a shared checkpoint that `node` received. Its members row and its ConfState hold voters 1 to
+/// 3 and no learner.
+pub(in crate::node) async fn covering_snapshot(node: &Node, dir: &std::path::Path) -> Message {
+    let id = publish_base(dir, |state| {
+        Box::pin(async move {
+            // The snapshot has term 2.
+            state.entry_term = 2;
+            for index in state.applied + 1..=200 {
+                state.apply(index, None).await.unwrap();
+            }
+        })
+    })
+    .await;
+    node.shared_source().receive(id).await.unwrap();
+    view_snapshot(id)
+}
+
+/// A snapshot of index 200 and term 2 from leader 2 to member 1 that names checkpoint `id`.
+/// Its ConfState holds voters 1 to 3.
+pub(in crate::node) fn view_snapshot(id: uuid::Uuid) -> Message {
     let mut snapshot = Snapshot::default();
     snapshot.mut_metadata().index = 200;
     snapshot.mut_metadata().term = 2;
     snapshot.mut_metadata().mut_conf_state().voters = vec![1, 2, 3];
-    snapshot.data = state.snapshot_data().await.unwrap();
-    state.close().await.unwrap();
+    snapshot.data = crate::state::transfer::ViewDescriptor::new(id)
+        .encode()
+        .unwrap();
     let mut message = Message::default();
     message.set_msg_type(MessageType::MsgSnapshot);
     message.from = 2;
@@ -95,14 +145,12 @@ async fn covering_snapshot(source: &std::path::Path) -> Message {
 /// ConfState is the one of the snapshot, and apply goes on above it. A stale adoption that
 /// completes after the snapshot does not change it either.
 #[tokio::test]
-#[ignore = "see #149"]
 async fn a_covering_snapshot_ends_a_held_job_without_its_stale_conf_changes() {
     let dir = tempfile::tempdir().unwrap();
-    let source = tempfile::tempdir().unwrap();
     let mut node = held_member(dir.path()).await;
     node.drive_ready().await.unwrap();
     assert_eq!(node.state.applied, 2);
-    let snapshot = covering_snapshot(source.path()).await;
+    let snapshot = covering_snapshot(&node, dir.path()).await;
     let conf = snapshot
         .get_snapshot()
         .get_metadata()
@@ -268,18 +316,15 @@ async fn a_held_member_fences_linearizable_reads() {
 /// work, such as a queued state read. After the log cache stages the record and stores it, the
 /// install runs first, and the read sees the installed state.
 #[tokio::test]
-#[ignore = "see #149"]
 async fn apply_waits_for_the_record_of_an_accepted_snapshot() {
     let dir = tempfile::tempdir().unwrap();
-    let source = tempfile::tempdir().unwrap();
     let (events, _) = mpsc::channel(256);
     let options = super::super::tests::options(dir.path());
     let mut node = Node::open_with_transport(options, events, Some(BTreeMap::new()))
         .await
         .unwrap();
-    node.raw
-        .step(covering_snapshot(source.path()).await)
-        .unwrap();
+    let snapshot = covering_snapshot(&node, dir.path()).await;
+    node.raw.step(snapshot).unwrap();
     assert_eq!(node.accepted_snapshot(), 200);
     assert_eq!(node.raw.store().staged_snapshot_index(), 0);
     let (tx, reply) = oneshot::channel();
