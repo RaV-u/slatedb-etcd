@@ -15,8 +15,8 @@ three-member cluster at `5e41fe3`, on macOS arm64 with Colima.
 
 `tests/downstream/storage_test.go` runs every exported test function of the Kubernetes storage
 test package (`k8s.io/apiserver` v0.34.1 `pkg/storage/testing`), against slatedb-etcd and
-against etcd v3.6.5. CI runs them on each pull request with
-`python3 scripts/check-compat.py --suite downstream`.
+against etcd v3.6.5. Full CI runs them on each push to main, daily, and on pull requests with the
+`ci:full` label. The local command is `python3 scripts/check-compat.py --suite downstream`.
 
 | Store under test | Cases | slatedb-etcd | etcd |
 | --- | --- | --- | --- |
