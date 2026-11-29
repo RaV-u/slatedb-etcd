@@ -132,6 +132,4 @@ Use fresh data directories and object prefixes for this version. There is no for
 Native backups have a separate format, 4, which this version does not change. A native backup of
 the previous binary still restores.
 Mixed binary versions and rolling upgrades are unsupported.
-Data directories of replicated state mode or of a member-local store are not supported. A member
-refuses to start on them.
 The etcd client protocol remains separate from this internal storage format.

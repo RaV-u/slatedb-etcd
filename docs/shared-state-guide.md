@@ -34,7 +34,8 @@ it.
 ```
 
 Each member keeps its Raft log in its local data directory. S3 does not replace the log.
-All members use the same bucket, endpoint, region, and prefix.
+All members use the same bucket, endpoint, region, and prefix. Later starts take the quota from
+the cluster claim. A member with other initial voters than the claim refuses to open the writer.
 
 ### Shared store ID
 
@@ -114,10 +115,14 @@ Raft. Each checkpoint pins its SSTs, so storage grows with the number of kept ch
 | `fenced` (default) | Deletes old checkpoints that no member reported in 10 min | Two plus pinned |
 | `off` | The leader deletes no checkpoint | Each checkpoint keeps its SSTs |
 
-`fenced` checks the writer epoch before each deletion. SlateDB 0.18.1 deletes a checkpoint without
-its own epoch check, so a deposed leader can still delete a checkpoint that a member of the new
-leader pins. That member then rebuilds its state from a newer checkpoint. Keep `off` when you
-cannot accept this race.
+`fenced` checks the writer epoch before each deletion, and a new leader waits 10 s for member
+reports first. SlateDB 0.18.1 deletes a checkpoint without its own epoch check, so a deposed
+leader can still delete a checkpoint that a member of the new leader pins. That member then
+rebuilds its state from a newer checkpoint, and no read returns wrong data. #81 tracks the exact
+fix. Keep `off` when you cannot accept this race. With `off`, storage grows without a bound: in
+#188 the bucket held 8.0 GiB after 34 minutes, against 2.9 GiB with `fenced`. Checkpoint expiry
+is future work. It needs recovery after an offline period longer than the lifetime, and follower
+reads across missed renewals.
 
 Manual cleanup with `off`:
 
@@ -192,6 +197,11 @@ further write. Old checkpoints keep their SSTs until retention or a manual clean
 The call returns after the leader applied the announcement of that checkpoint. If the leader
 changes first, the call fails with a retryable `Unavailable` error. Run it again on the new
 leader.
+
+MoveLeader first requests a checkpoint of the applied state. It transfers the lead when the
+applied base covers the applied index of the request, or 3 s after the newest pending MoveLeader
+request even if the base still trails that index. The new leader then materializes the overlay
+above the base. The request fails after 10 s if the target does not lead.
 
 A manual checkpoint keeps its commit index. When apply reaches that index, the leader requests a
 publication that covers it. A follower sends the request to the leader in its view report, and

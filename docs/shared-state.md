@@ -337,6 +337,15 @@ An idle cluster makes no new checkpoints. Light writes make one each `--view-max
 writes make one for each 64 MiB memtable. A checkpoint costs one manifest write and one small
 Raft entry.
 
+A new writer, and each explicit publication request, announces the newest checkpoint again when
+no applied announcement or base covers it. A writer that stopped after a checkpoint and before
+its announcement committed leaves such a checkpoint. Raft can also drop an announcement
+proposal, for example during a leader transfer. The writer then announces the checkpoint again
+after a backoff from 100 ms to 2 s, also on an idle cluster. A failed check of the checkpoint
+list is also tried again. After Raft takes a proposal, the writer checks again after 2 s. It
+does not announce a checkpoint again when the leader applied its announcement, or when its index
+is at or below the leader's base.
+
 `--view-max-age` is the main trade-off. A shorter age reduces overlay memory and log retention.
 It also makes smaller L0 SSTs and more compaction.
 
@@ -426,7 +435,7 @@ Scans and backups yield to the runtime every few hundred steps, also in a long r
    [Base cache warm](#base-cache-warm).
 3. The switch waits until the covered index reaches `F(C)`. The new base index is
    `min(covers, covered)`. If it is not above the current base index, close the reader and stop
-   (invariant 6). Opens can finish out of order.
+   (invariant 6).
 4. Publish later views as `(reader(C), segments above the base index)`. Report `C` in `ViewAck`.
 5. When no view uses the old reader, close it and release the segments at or below the base
    index.
@@ -437,8 +446,11 @@ A member can release a batch above `F(C)`. The batch holds only rows that `C` al
 a new leader's materializer can skip it. `last_l0_seq` is at or above `F(C)`, but it can be
 below the released batch.
 
-A failed open does not change the current base. The member keeps its view and overlay, and it
-waits for the next checkpoint.
+A member opens announced checkpoints one at a time. A started open runs to its end, so the base
+advances under a steady stream of announcements. Only the newest announced checkpoint waits for
+the next open. A failed open does not change the current base. The member keeps its view and
+overlay. It tries again after a backoff from 100 ms to 2 s, also when it is idle, unless a newer
+checkpoint waits.
 
 ### Base cache warm
 

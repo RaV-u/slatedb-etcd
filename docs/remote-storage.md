@@ -29,10 +29,9 @@ different local owner cannot reuse it. A lost claim response is safe to retry wi
 directory and identity.
 
 Keep the binding and Raft directory together. Changing the bucket, endpoint, region, prefix,
-cluster, or member requires a new directory and a deliberate restore or member replacement. A data
-directory of replicated state mode or of a member-local store is not supported. A copied directory
-must not run concurrently with its original. SlateDB writer fencing is a final defense, not an
-operator lock service.
+cluster, or member requires a new directory and a deliberate restore or member replacement. A
+copied directory must not run concurrently with its original. SlateDB writer fencing is a final
+defense, not an operator lock service.
 
 A native backup restore requires a new cluster identity or unused S3 prefix.
 Losing the local Raft log can lose committed work that has not reached S3.
