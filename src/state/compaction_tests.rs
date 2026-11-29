@@ -6,6 +6,7 @@ use super::*;
 use crate::maintenance::HASH;
 use crate::proto::etcdserverpb::request_op::Request as Op;
 use crate::proto::etcdserverpb::*;
+use crate::random::Random;
 use prost::Message;
 
 /// The former apply path. It removes all obsolete rows in one batch.
@@ -144,18 +145,6 @@ fn range(revision: i64) -> RequestOp {
             revision,
             ..Default::default()
         })),
-    }
-}
-
-struct Random(u64);
-
-impl Random {
-    fn next(&mut self, bound: u64) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        (self.0 >> 33) % bound
     }
 }
 

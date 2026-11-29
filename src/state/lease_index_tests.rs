@@ -4,6 +4,7 @@ use super::*;
 use crate::lease::{LeaseCommand, LeaseReply};
 use crate::proto::etcdserverpb::request_op::Request as Op;
 use crate::proto::etcdserverpb::*;
+use crate::random::Random;
 
 fn put(key: &[u8], value: &[u8], lease: i64) -> RequestOp {
     RequestOp {
@@ -99,24 +100,12 @@ async fn ttl_keys(state: &mut StateMachine, id: i64) -> Vec<Vec<u8>> {
     }
 }
 
-/// A small deterministic generator. Tests must not depend on a seedless source.
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self, bound: u64) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0 % bound
-    }
-}
-
 #[tokio::test]
 async fn lease_sets_match_a_rebuild_after_random_operations() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = StateMachine::open_test(dir.path()).await.unwrap();
     let ids = [1_i64, 2, 3, 4];
-    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut rng = Random(1);
     let key = |n: u64| format!("k{n:02}").into_bytes();
     for step in 0..600 {
         let k = key(rng.next(24));

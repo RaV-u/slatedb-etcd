@@ -8,20 +8,9 @@ use crate::proto::etcdserverpb::request_op::Request as Op;
 use crate::proto::etcdserverpb::response_op::Response as Resp;
 use crate::proto::etcdserverpb::*;
 use crate::proto::mvccpb::KeyValue;
+use crate::random::Random;
 
 type Model = BTreeMap<i64, BTreeMap<Vec<u8>, KeyValue>>;
-
-struct Random(u64);
-
-impl Random {
-    fn next(&mut self, bound: u64) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        (self.0 >> 33) % bound
-    }
-}
 
 // Prefix pairs and high bytes check that the history key order matches the user key order.
 const KEYS: &[&[u8]] = &[

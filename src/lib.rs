@@ -19,6 +19,8 @@ pub mod node;
 pub mod object;
 mod peer;
 pub mod proto;
+#[cfg(test)]
+mod random;
 pub mod server;
 pub mod state;
 pub mod status;
