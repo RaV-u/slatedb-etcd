@@ -2,17 +2,10 @@
 
 use anyhow::Result;
 use prometheus::{
-    core::Collector, exponential_buckets, Histogram, HistogramOpts, HistogramVec, IntCounter,
-    IntGauge, Registry,
+    exponential_buckets, Histogram, HistogramOpts, HistogramVec, IntCounter, IntGauge, Registry,
 };
 
-pub(super) fn register<T: Collector + Clone + 'static>(
-    registry: &Registry,
-    metric: T,
-) -> Result<T> {
-    registry.register(Box::new(metric.clone()))?;
-    Ok(metric)
-}
+use super::{counter, gauge, register};
 
 pub(crate) struct StateMeters {
     pub registry: Registry,
@@ -65,36 +58,32 @@ impl StateMeters {
             0.1,
             13,
         )?;
-        register(
+        gauge(
             &registry,
-            IntGauge::new(
-                "etcd_disk_defrag_inflight",
-                "Active defragmentation operations.",
-            )?,
+            "etcd_disk_defrag_inflight",
+            "Active defragmentation operations.",
         )?;
         Ok(Self {
-            puts: register(
+            puts: counter(&registry, "etcd_mvcc_put_total", "MVCC Put operations.")?,
+            deletes: counter(
                 &registry,
-                IntCounter::new("etcd_mvcc_put_total", "MVCC Put operations.")?,
+                "etcd_mvcc_delete_total",
+                "MVCC DeleteRange operations.",
             )?,
-            deletes: register(
+            put_bytes: gauge(
                 &registry,
-                IntCounter::new("etcd_mvcc_delete_total", "MVCC DeleteRange operations.")?,
+                "etcd_debugging_mvcc_total_put_size_in_bytes",
+                "Total Put key and value bytes.",
             )?,
-            put_bytes: register(
+            grants: counter(
                 &registry,
-                IntGauge::new(
-                    "etcd_debugging_mvcc_total_put_size_in_bytes",
-                    "Total Put key and value bytes.",
-                )?,
+                "etcd_debugging_lease_granted_total",
+                "Granted leases.",
             )?,
-            grants: register(
+            revokes: counter(
                 &registry,
-                IntCounter::new("etcd_debugging_lease_granted_total", "Granted leases.")?,
-            )?,
-            revokes: register(
-                &registry,
-                IntCounter::new("etcd_debugging_lease_revoked_total", "Revoked leases.")?,
+                "etcd_debugging_lease_revoked_total",
+                "Revoked leases.",
             )?,
             ttl: histogram(
                 "etcd_debugging_lease_ttl_total",
@@ -151,23 +140,20 @@ pub(crate) struct WatchMeters {
 impl WatchMeters {
     pub fn new(registry: &Registry) -> Result<Self> {
         Ok(Self {
-            watchers: register(
+            watchers: gauge(
                 registry,
-                IntGauge::new("etcd_debugging_mvcc_watcher_total", "Active watchers.")?,
+                "etcd_debugging_mvcc_watcher_total",
+                "Active watchers.",
             )?,
-            streams: register(
+            streams: gauge(
                 registry,
-                IntGauge::new(
-                    "etcd_debugging_mvcc_watch_stream_total",
-                    "Active Watch streams.",
-                )?,
+                "etcd_debugging_mvcc_watch_stream_total",
+                "Active Watch streams.",
             )?,
-            events: register(
+            events: counter(
                 registry,
-                IntCounter::new(
-                    "etcd_debugging_mvcc_events_total",
-                    "Events sent to watchers.",
-                )?,
+                "etcd_debugging_mvcc_events_total",
+                "Events sent to watchers.",
             )?,
         })
     }

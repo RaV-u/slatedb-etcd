@@ -431,11 +431,7 @@ impl Holders {
 
     /// Register the gauges of the holders in `registry`.
     pub(crate) fn register(&self, registry: &prometheus::Registry) -> anyhow::Result<()> {
-        let gauge = |name: &str, help: &str| -> anyhow::Result<prometheus::IntGauge> {
-            let gauge = prometheus::IntGauge::new(name, help)?;
-            registry.register(Box::new(gauge.clone()))?;
-            Ok(gauge)
-        };
+        let gauge = |name, help| crate::metrics::gauge(registry, name, help);
         let gauges = Gauges {
             holders: gauge(
                 "slatedb_etcd_shared_backup_streams",
