@@ -35,8 +35,8 @@ func checkLargeValues(ctx context.Context, t *testing.T, api *clientv3.Client, m
 }
 
 // Save a shared-mode backup above 64 MiB and restore it into a new shared cluster. The restore
-// crashes after its first durable rows. The same command waits for the stale lease, continues
-// after the stored rows. Every key keeps its acknowledged value, and the cluster accepts a write.
+// crashes after its first durable rows. The same command continues after the stored rows at once.
+// Every key keeps its acknowledged value, and the cluster accepts a write.
 func TestFailpointSharedRestore(t *testing.T) {
 	const mib = 72
 	source := newClusterSize(t, 1)

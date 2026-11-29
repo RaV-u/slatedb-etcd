@@ -1,7 +1,6 @@
-//! Shared-mode restore: the step table, the batches, the resume, and the lease takeover.
+//! Shared-mode restore: the step table, the batches, the resume, and the one writer.
 
 use super::*;
-use crate::object::faults::{FaultStore, STALL_STATE_PUT};
 use crate::state::shared::tests::{checkpoint, open_shared, options, put, writer};
 use slatedb::object_store::memory::InMemory;
 use std::path::Path as FilePath;
@@ -16,6 +15,7 @@ fn input(rows: u64) -> Input {
         alarm_member: 1,
         auth_tokens: DROP_TOKENS.to_owned(),
         transform: TRANSFORM,
+        writer: 1,
     }
 }
 
@@ -27,7 +27,7 @@ fn progress(ordinal: u64) -> Progress {
     }
 }
 
-/// The facts of a lease owner that opened its writer on an empty database.
+/// The facts of the writer of the input after it opened its writer on an empty database.
 fn owner() -> Facts {
     Facts {
         marker: None,
@@ -36,7 +36,6 @@ fn owner() -> Facts {
         }),
         stored: true,
         input: Some(input(10)),
-        lease: Lease::Ours,
         checkpoint: None,
         rows: Some(Rows::Empty),
     }
@@ -77,10 +76,9 @@ fn next_maps_each_observation_to_one_step() {
             Step::Done,
         ),
         (
-            "marker beside a stale lease and an early checkpoint",
+            "marker beside an early checkpoint",
             Facts {
                 marker: Some(Some("aa".into())),
-                lease: Lease::Other { stale: true },
                 checkpoint: Some((id, 0)),
                 rows: Some(Rows::Other),
                 ..owner()
@@ -112,7 +110,6 @@ fn next_maps_each_observation_to_one_step() {
                 claim: None,
                 stored: false,
                 input: None,
-                lease: Lease::Absent { stale: false },
                 rows: None,
                 ..owner()
             },
@@ -154,24 +151,11 @@ fn next_maps_each_observation_to_one_step() {
             Facts {
                 stored: false,
                 input: None,
-                lease: Lease::Absent { stale: false },
                 rows: None,
                 ..owner()
             },
             Some(Step::CreateInput),
             Step::Wait,
-        ),
-        (
-            "claim without input, stale",
-            Facts {
-                stored: false,
-                input: None,
-                lease: Lease::Absent { stale: true },
-                rows: None,
-                ..owner()
-            },
-            Some(Step::CreateInput),
-            Step::Pending,
         ),
         (
             "rows before the input",
@@ -218,19 +202,12 @@ fn next_maps_each_observation_to_one_step() {
             Step::Wait,
         ),
         (
-            "no lease",
+            "input of another writer",
             Facts {
-                lease: Lease::Absent { stale: false },
-                rows: None,
-                ..owner()
-            },
-            Some(Step::TakeLease),
-            Step::Wait,
-        ),
-        (
-            "live lease",
-            Facts {
-                lease: Lease::Other { stale: false },
+                input: Some(Input {
+                    writer: 2,
+                    ..input(10)
+                }),
                 rows: None,
                 ..owner()
             },
@@ -238,17 +215,20 @@ fn next_maps_each_observation_to_one_step() {
             Step::Wait,
         ),
         (
-            "stale lease",
+            "input of another writer with partial rows",
             Facts {
-                lease: Lease::Other { stale: true },
-                rows: None,
+                input: Some(Input {
+                    writer: 2,
+                    ..input(10)
+                }),
+                rows: Some(Rows::Partial(progress(4))),
                 ..owner()
             },
-            Some(Step::TakeLease),
-            Step::Pending,
+            Some(Step::Wait),
+            Step::Wait,
         ),
         (
-            "lease before the writer",
+            "input of this writer before its open",
             Facts {
                 rows: None,
                 ..owner()
@@ -312,10 +292,13 @@ fn next_maps_each_observation_to_one_step() {
             Step::Wait,
         ),
         (
-            "completed checkpoint",
+            "completed checkpoint of another writer",
             Facts {
+                input: Some(Input {
+                    writer: 2,
+                    ..input(10)
+                }),
                 checkpoint: Some((id, 11)),
-                lease: Lease::Other { stale: false },
                 ..owner()
             },
             Some(Step::Mark(id)),
@@ -369,7 +352,7 @@ impl Member {
         let marker = get_json::<serde_json::Value>(&self.source, BOOTSTRAP).await;
         marker
             .unwrap()
-            .map(|(marker, _)| marker["restore"].as_str().map(str::to_owned))
+            .map(|marker| marker["restore"].as_str().map(str::to_owned))
     }
 }
 
@@ -379,6 +362,28 @@ fn store() -> Arc<dyn ObjectStore> {
 
 fn checked(path: &FilePath, url: &str, hooks: Hooks) -> Restore {
     Restore::for_test(path, url, hooks)
+}
+
+/// A restore by `member` of a cluster with members 1, 2, and 3.
+fn by(path: &FilePath, member: u64, hooks: Hooks) -> Restore {
+    let peers = (1..=3)
+        .map(|id| (id, format!("http://127.0.0.1:{}", 2379 + id)))
+        .collect();
+    let members = crate::cluster::Store::initial(&peers);
+    let checked = backup::check(path, not_restored).unwrap();
+    let mut restore = Restore::new(checked, member, &members).unwrap();
+    restore.hooks = Arc::new(hooks);
+    restore
+}
+
+/// The result of a restore of `path` by member 1 of `by`, without interruptions.
+async fn single_by(path: &FilePath) -> (u64, String, Vec<(Vec<u8>, Vec<u8>)>) {
+    let store = store();
+    member(store.clone())
+        .restore(&by(path, 1, Hooks::default()))
+        .await
+        .unwrap();
+    contents(store).await
 }
 
 fn stopping(stop: Stop) -> Hooks {
@@ -545,11 +550,11 @@ async fn a_restore_of_many_batches_completes_at_its_index() {
     }
 }
 
-/// A restore stops after two durable flushes. A member with other URL text takes over the stale
-/// lease, continues after the stored rows, and produces the state of an uninterrupted restore:
-/// the membership row of the first member, no source token, the alarm owner, and no quota row.
+/// A restore stops after two durable flushes. A restart of the member with other URL text
+/// continues after the stored rows, and produces the state of an uninterrupted restore: the
+/// membership row of the first attempt, no source token, the alarm owner, and no quota row.
 #[tokio::test]
-async fn a_takeover_continues_after_the_durable_rows() {
+async fn a_restart_continues_after_the_durable_rows() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("snapshot");
     fixture(&path, 40).await;
@@ -559,21 +564,15 @@ async fn a_takeover_continues_after_the_durable_rows() {
     assert!(format!("{error:#}").contains("injected stop"), "{error:#}");
     let second = checked(&path, "http://localhost:2380/", Hooks::default());
     assert_ne!(first.input.members, second.input.members);
-    let started = Instant::now();
-    let member = member(store.clone());
-    member.restore(&second).await.unwrap();
-    assert!(
-        started.elapsed() >= STALE,
-        "the takeover waited for a stale lease"
-    );
+    member(store.clone()).restore(&second).await.unwrap();
     let resumed = second.hooks.started_after.lock().unwrap().unwrap();
     assert!(resumed > 0 && resumed < second.input.rows, "{resumed}");
     assert_eq!(contents(store).await, single(&path).await);
 }
 
 /// A restore stops before its first flush, after its completion, or after its checkpoint. A
-/// second member completes it with the state of an uninterrupted restore. Only the stop before
-/// the first flush writes rows again.
+/// restart of the member completes it with the state of an uninterrupted restore. Only the stop
+/// before the first flush writes rows again.
 #[tokio::test]
 async fn a_restore_completes_after_a_stop_at_each_stage() {
     let dir = tempfile::tempdir().unwrap();
@@ -597,9 +596,9 @@ async fn a_restore_completes_after_a_stop_at_each_stage() {
     }
 }
 
-/// Stored rows without the completion batch never become a bootstrap. An ordinary start waits
-/// for the lease and then fails. With a checkpoint of the partial rows at the restored index, it
-/// also fails. Neither writes a marker.
+/// Stored rows without the completion batch never become a bootstrap. An ordinary start waits.
+/// With a checkpoint of the partial rows at the restored index, it fails. Neither writes a
+/// marker.
 #[tokio::test]
 async fn rows_without_their_completion_never_bootstrap() {
     let dir = tempfile::tempdir().unwrap();
@@ -608,12 +607,9 @@ async fn rows_without_their_completion_never_bootstrap() {
     let restore = checked(&path, URL, stopping(Stop::AfterFlush(1)));
     let member = member(store());
     member.restore(&restore).await.unwrap_err();
-    let started = Instant::now();
-    let error = resolve_bootstrap(&member.source, &member.admin, false)
-        .await
-        .unwrap_err();
-    assert!(started.elapsed() >= STALE);
-    assert!(format!("{error:#}").contains("pending"), "{error:#}");
+    let waiting = resolve_bootstrap(&member.source, &member.admin, false);
+    let waited = tokio::time::timeout(Duration::from_secs(1), waiting).await;
+    assert!(waited.is_err(), "{waited:?}");
     assert_eq!(member.marker().await, None);
     let db = member.source.open_writer().await.unwrap();
     assert!(db.get(PROGRESS).await.unwrap().is_some());
@@ -725,16 +721,15 @@ async fn a_resume_rejects_rows_of_a_changed_prefix() {
     assert_eq!(member.marker().await, None);
 }
 
-/// Three members restore the same file at once. One holds the lease, and all three return.
+/// Three members restore the same file at once. Only the writer of the input writes rows, and
+/// all three return.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_members_restore_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("snapshot");
     fixture(&path, 20).await;
     let store = store();
-    let restores: Vec<_> = (0..3)
-        .map(|_| checked(&path, URL, Hooks::default()))
-        .collect();
+    let restores: Vec<_> = (1..=3).map(|id| by(&path, id, Hooks::default())).collect();
     let tasks: Vec<_> = restores
         .iter()
         .map(|restore| member(store.clone()).spawn(restore))
@@ -742,52 +737,50 @@ async fn three_members_restore_at_once() {
     for task in tasks {
         task.await.unwrap().unwrap();
     }
-    let writers = restores
+    let input: Input = get_json(&member(store.clone()).source, INPUT)
+        .await
+        .unwrap()
+        .unwrap();
+    let writers: Vec<_> = restores
         .iter()
         .filter(|restore| restore.hooks.started_after.lock().unwrap().is_some())
-        .count();
-    assert_eq!(writers, 1);
-    assert_eq!(contents(store).await, single(&path).await);
+        .map(|restore| restore.input.writer)
+        .collect();
+    assert_eq!(writers, [input.writer]);
+    let (_, _, rows) = contents(store).await;
+    // The input of any member gives the same membership row.
+    assert_eq!(rows, single_by(&path).await.2);
 }
 
-/// A takeover hashes the stored prefix again for longer than `STALE`. It renews the lease while
-/// it hashes, so a competing member waits and does not take over.
+/// Member 1 creates the input and stops after two durable flushes. Member 2 with the same file
+/// waits and writes no row. A restart of member 1 continues after the stored rows and publishes.
+/// Member 2 then returns, and the state is that of an uninterrupted restore.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_long_prefix_check_keeps_the_lease() {
+async fn only_the_writer_of_the_input_writes_rows() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("snapshot");
     fixture(&path, 40).await;
     let store = store();
-    let first = checked(&path, URL, stopping(Stop::AfterFlush(3)));
+    let first = by(&path, 1, stopping(Stop::AfterFlush(2)));
     member(store.clone()).restore(&first).await.unwrap_err();
-    let slow = checked(
-        &path,
-        URL,
-        Hooks {
-            rehash_delay: Duration::from_millis(250),
-            ..Default::default()
-        },
-    );
-    let started = Instant::now();
-    let taking = member(store.clone()).spawn(&slow);
-    // Wait until the slow member took the lease, then start a competitor.
-    while slow.hooks.started_after.lock().unwrap().is_none() {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let competing = checked(&path, URL, Hooks::default());
-    let waiting = member(store.clone()).spawn(&competing);
-    taking.await.unwrap().unwrap();
+    let other = by(&path, 2, Hooks::default());
+    let waiting = member(store.clone()).spawn(&other);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!waiting.is_finished());
+    let restart = by(&path, 1, Hooks::default());
+    member(store.clone()).restore(&restart).await.unwrap();
     waiting.await.unwrap().unwrap();
-    assert!(competing.hooks.started_after.lock().unwrap().is_none());
-    assert!(started.elapsed() >= STALE * 3);
-    assert_eq!(contents(store).await, single(&path).await);
+    assert!(other.hooks.started_after.lock().unwrap().is_none());
+    let resumed = restart.hooks.started_after.lock().unwrap().unwrap();
+    assert!(resumed > 0 && resumed < restart.input.rows, "{resumed}");
+    assert_eq!(contents(store).await, single_by(&path).await);
 }
 
-/// The lease owner pauses just before its writer opens. Another member takes over, publishes,
-/// and a writer stores a later row. The old owner then opens its writer, finds the marker, and
-/// changes nothing.
+/// A process of the writer pauses just before its writer opens. A restart of the member
+/// publishes, and a writer stores a later row. The paused process then opens its writer, finds
+/// the marker, and changes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_owner_paused_before_its_open_changes_nothing() {
+async fn a_process_paused_before_its_open_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("snapshot");
     fixture(&path, 10).await;
@@ -837,46 +830,8 @@ async fn an_owner_paused_before_its_open_changes_nothing() {
     );
 }
 
-/// The lease owner hangs in a file read, or in a flush while its lease store stays healthy. It
-/// stops renewing, so another member takes over and completes the restore. The hung owner then
-/// returns without an error.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_hung_owner_loses_the_lease() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("snapshot");
-    fixture(&path, 20).await;
-    let expected = single(&path).await;
-    for flush in [false, true] {
-        let store = store();
-        let faults = Arc::new(FaultStore::new(store.clone()));
-        let hung = checked(
-            &path,
-            URL,
-            Hooks {
-                stall_reads: (!flush).into(),
-                batch_delay: Duration::from_millis(20),
-                ..Default::default()
-            },
-        );
-        let task = member(faults.clone()).spawn(&hung);
-        while hung.hooks.started_after.lock().unwrap().is_none() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        if flush {
-            faults.set(STALL_STATE_PUT);
-        }
-        let successor = checked(&path, URL, Hooks::default());
-        member(store.clone()).restore(&successor).await.unwrap();
-        assert!(successor.hooks.started_after.lock().unwrap().is_some());
-        hung.hooks.stall_reads.store(false, Ordering::Relaxed);
-        faults.set(0);
-        task.await.unwrap().unwrap();
-        assert_eq!(contents(store).await, expected, "flush {flush}");
-    }
-}
-
-/// An ordinary start begins while a restore runs for longer than `STALE`. It waits while the
-/// restore makes progress, and it opens the restored state after the completion.
+/// An ordinary start begins while a restore runs. It waits, and it opens the restored state after
+/// the marker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_ordinary_start_waits_for_a_long_restore() {
     let dir = tempfile::tempdir().unwrap();
@@ -891,18 +846,13 @@ async fn an_ordinary_start_waits_for_a_long_restore() {
             ..Default::default()
         },
     );
-    let started = Instant::now();
     let restoring = member(store.clone()).spawn(&slow);
     while slow.hooks.started_after.lock().unwrap().is_none() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let ordinary = open_shared(store.clone()).await;
-    assert!(
-        started.elapsed() > STALE * 2,
-        "{} rows in {:?}",
-        slow.input.rows,
-        started.elapsed()
-    );
+    let marker = member(store.clone()).marker().await;
+    assert_eq!(marker, Some(Some(slow.input.digest.clone())));
     restoring.await.unwrap().unwrap();
     assert_eq!(ordinary.applied, slow.input.index());
     ordinary.close().await.unwrap();
@@ -962,7 +912,8 @@ async fn a_restore_rejects_unordered_rows() {
     assert!(error.to_string().contains("unordered"), "{error:#}");
 }
 
-/// A restore into a shared state that an ordinary start created fails.
+/// A restore into a shared state that an ordinary start created fails. The state has rows and no
+/// bootstrap claim.
 #[tokio::test]
 async fn a_restore_into_an_ordinary_state_fails() {
     let dir = tempfile::tempdir().unwrap();
@@ -984,11 +935,56 @@ async fn a_restore_into_an_ordinary_state_fails() {
     );
 }
 
-/// A store whose reads fail for each path that contains one of `failing`.
+/// Member 2 reads no bootstrap claim. Member 1 then claims the restore and makes rows durable
+/// before member 2 reads anything else. Member 2 does not take the rows for an unknown write: it
+/// waits, and it returns after a restart of member 1 publishes the restore.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_between_the_reads_of_a_member_is_no_unknown_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot");
+    fixture(&path, 20).await;
+    let store = store();
+    let (reached, resume) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let paused = Arc::new(FailingReads {
+        inner: store.clone(),
+        failing: Default::default(),
+        pause: std::sync::Mutex::new(Some((
+            BOOTSTRAP_OP.to_owned(),
+            reached.clone(),
+            resume.clone(),
+        ))),
+    });
+    let second = by(&path, 2, Hooks::default());
+    let waiting = member(paused).spawn(&second);
+    reached.notified().await;
+    let first = by(&path, 1, stopping(Stop::AfterFlush(1)));
+    member(store.clone()).restore(&first).await.unwrap_err();
+    let db = member(store.clone()).source.open_writer().await.unwrap();
+    assert!(db.get(PROGRESS).await.unwrap().is_some());
+    db.close().await.unwrap();
+    resume.notify_one();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!waiting.is_finished(), "{:?}", waiting.await);
+    let restart = by(&path, 1, Hooks::default());
+    member(store.clone()).restore(&restart).await.unwrap();
+    waiting.await.unwrap().unwrap();
+    assert!(second.hooks.started_after.lock().unwrap().is_none());
+    assert_eq!(contents(store).await, single_by(&path).await);
+}
+
+/// A pause after one read: the path part, then (reached, resume).
+type Pause = (String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
+/// A store whose reads fail for each path that contains one of `failing`. The first read of a
+/// path that contains the part of `pause` completes, and then waits for `resume`.
 #[derive(Debug)]
 struct FailingReads {
     inner: Arc<dyn ObjectStore>,
     failing: std::sync::Mutex<Vec<String>>,
+    pause: std::sync::Mutex<Option<Pause>>,
 }
 
 impl std::fmt::Display for FailingReads {
@@ -1028,7 +1024,19 @@ impl ObjectStore for FailingReads {
                 source: std::io::Error::other("an injected read failure").into(),
             });
         }
-        self.inner.get_opts(path, options).await
+        let result = self.inner.get_opts(path, options).await;
+        let pause = {
+            let mut pause = self.pause.lock().unwrap();
+            match &*pause {
+                Some((part, _, _)) if path.as_ref().contains(part.as_str()) => pause.take(),
+                _ => None,
+            }
+        };
+        if let Some((_, reached, resume)) = pause {
+            reached.notify_one();
+            resume.notified().await;
+        }
+        result
     }
 
     fn delete_stream(
@@ -1041,7 +1049,10 @@ impl ObjectStore for FailingReads {
     fn list(
         &self,
         prefix: Option<&Path>,
-    ) -> futures::stream::BoxStream<'static, slatedb::object_store::Result<ObjectMeta>> {
+    ) -> futures::stream::BoxStream<
+        'static,
+        slatedb::object_store::Result<slatedb::object_store::ObjectMeta>,
+    > {
         self.inner.list(prefix)
     }
 
@@ -1062,7 +1073,7 @@ impl ObjectStore for FailingReads {
     }
 }
 
-/// A restore completes, and a later checkpoint holds a put. Then reads of the restore lease, or
+/// A restore completes, and a later checkpoint holds a put. Then reads of the restore input, or
 /// of the restore checkpoint, fail. The marker decides the bootstrap, so an ordinary restart and
 /// a retry of the same file both open the newer base.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1094,18 +1105,19 @@ async fn a_bootstrapped_cluster_needs_no_restore_object() {
         listed.iter().any(|path| path.ends_with(&manifest)),
         "{listed:?}"
     );
-    for failing in [LEASE.to_owned(), manifest] {
+    for failing in [INPUT.to_owned(), manifest] {
         let faulty: Arc<dyn ObjectStore> = Arc::new(FailingReads {
             inner: store.clone(),
             failing: std::sync::Mutex::new(vec![failing.clone()]),
+            pause: Default::default(),
         });
         // The injected failure reaches the restore objects. An open of the restore checkpoint
         // retries the failed read and does not return.
         let source = member(faulty.clone()).source;
-        let lease = get_json::<LeaseBody>(&source, LEASE).await;
+        let input = get_json::<Input>(&source, INPUT).await;
         let open = open_present(&source, restored.id);
         let base = tokio::time::timeout(Duration::from_secs(3), open).await;
-        assert!(lease.is_err() || !matches!(base, Ok(Ok(_))), "{failing}");
+        assert!(input.is_err() || !matches!(base, Ok(Ok(_))), "{failing}");
         // A start that reads the restore objects fails, or retries the read without an end.
         let limit = Duration::from_secs(20);
         let state = tokio::time::timeout(limit, open_shared(faulty.clone())).await;
@@ -1128,11 +1140,11 @@ async fn a_bootstrapped_cluster_needs_no_restore_object() {
     }
 }
 
-/// A member pauses just before its writer opens, and its lease goes stale. Another member takes
-/// over and writes rows. The paused open then fences the new owner. The owner still holds the
-/// lease, so it opens again and completes without a restart. The paused member writes nothing.
+/// Two processes of the writer member run at once. One pauses just before its writer opens, and
+/// the other writes rows. The paused open then fences the other writer, which stops and does not
+/// open again. The paused process continues after the durable rows and completes the restore.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_stale_open_does_not_stop_the_lease_owner() {
+async fn a_fenced_restore_writer_stops() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("snapshot");
     fixture(&path, 40).await;
@@ -1146,12 +1158,13 @@ async fn a_stale_open_does_not_stop_the_lease_owner() {
         URL,
         Hooks {
             before_open: Some((reached.clone(), resume.clone())),
+            batch_delay: Duration::from_millis(30),
             ..Default::default()
         },
     );
-    let stale = member(store.clone()).spawn(&paused);
+    let paused_task = member(store.clone()).spawn(&paused);
     reached.notified().await;
-    let owner = checked(
+    let fenced = checked(
         &path,
         URL,
         Hooks {
@@ -1159,17 +1172,23 @@ async fn a_stale_open_does_not_stop_the_lease_owner() {
             ..Default::default()
         },
     );
-    let owning = member(store.clone()).spawn(&owner);
-    while owner.hooks.started_after.lock().unwrap().is_none() {
+    let fencing = member(store.clone()).spawn(&fenced);
+    while fenced.hooks.started_after.lock().unwrap().is_none() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
     resume.notify_one();
-    owning.await.unwrap().unwrap();
-    stale.await.unwrap().unwrap();
-    assert!(paused.hooks.started_after.lock().unwrap().is_none());
-    let resumed = owner.hooks.started_after.lock().unwrap().unwrap();
-    assert!(resumed > 0, "the owner continued after its durable rows");
+    let error = fencing.await.unwrap().unwrap_err();
+    assert!(
+        format!("{error:#}").contains("another process of this member"),
+        "{error:#}"
+    );
+    paused_task.await.unwrap().unwrap();
+    let resumed = paused.hooks.started_after.lock().unwrap().unwrap();
+    assert!(
+        resumed > 0,
+        "the paused process continued after the durable rows"
+    );
     assert_eq!(contents(store).await, single(&path).await);
 }
 
@@ -1184,8 +1203,8 @@ async fn open_join(store: Arc<dyn ObjectStore>) -> Result<StateMachine> {
 }
 
 /// A restore stops after its first durable rows. A joining member with an empty log does not
-/// open before the restore completes. It waits while the lease changes, fails once the lease is
-/// stale, and claims nothing. With a restore that makes progress, it opens after the completion.
+/// open before the restore completes. It waits and claims nothing. With a restore that makes
+/// progress, it opens after the completion.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_join_waits_for_a_pending_restore() {
     let dir = tempfile::tempdir().unwrap();
@@ -1200,10 +1219,8 @@ async fn a_join_waits_for_a_pending_restore() {
         .restore(&checked(&path, URL, stopping(Stop::AfterFlush(1))))
         .await
         .unwrap_err();
-    let started = Instant::now();
-    let error = open_join(store.clone()).await.err().unwrap();
-    assert!(started.elapsed() >= STALE);
-    assert!(format!("{error:#}").contains("pending"), "{error:#}");
+    let waited = tokio::time::timeout(Duration::from_secs(1), open_join(store.clone())).await;
+    assert!(waited.is_err());
     assert_eq!(stopped.marker().await, None);
     let claim = bootstrap_op(&stopped.source).await.unwrap();
     assert!(
@@ -1223,13 +1240,11 @@ async fn a_join_waits_for_a_pending_restore() {
             ..Default::default()
         },
     );
-    let started = Instant::now();
     let restoring = member(store.clone()).spawn(&slow);
     while slow.hooks.started_after.lock().unwrap().is_none() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let joined = open_join(store.clone()).await.unwrap();
-    assert!(started.elapsed() > STALE * 2);
     let marker = member(store).marker().await;
     assert_eq!(marker, Some(Some(slow.input.digest.clone())));
     restoring.await.unwrap().unwrap();
@@ -1287,39 +1302,9 @@ async fn a_restored_lease_survives_a_stale_expiration() {
     state.close().await.unwrap();
 }
 
-/// The write pass reads one large row slowly, for longer than `STALE`. Each read that returns
-/// bytes counts as progress, so the owner keeps the lease and a competitor waits. A read that
-/// returns nothing loses the lease. See `a_hung_owner_loses_the_lease`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_slow_large_row_keeps_the_lease() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("snapshot");
-    backup::write_image(&path, vec![(b"etcd/large".to_vec(), vec![b'v'; 2 << 20])]);
-    let store = store();
-    let slow = checked(
-        &path,
-        URL,
-        Hooks {
-            read_throttle: Some((16 << 10, Duration::from_millis(20))),
-            ..Default::default()
-        },
-    );
-    let started = Instant::now();
-    let owning = member(store.clone()).spawn(&slow);
-    while slow.hooks.started_after.lock().unwrap().is_none() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    let competing = checked(&path, URL, Hooks::default());
-    let waiting = member(store.clone()).spawn(&competing);
-    owning.await.unwrap().unwrap();
-    waiting.await.unwrap().unwrap();
-    assert!(competing.hooks.started_after.lock().unwrap().is_none());
-    assert!(started.elapsed() > STALE);
-}
-
-/// A member pauses before its writer opens, and another member takes over and publishes the
-/// restore. The paused open then fails, and the obsolete lease cannot be read. The marker
-/// decides first, so the member starts from the published restore.
+/// A process of the writer pauses before its writer opens, and a restart of the member publishes
+/// the restore. The paused open then fails, and the restore input cannot be read. The marker
+/// decides first, so the process starts from the published restore.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_open_after_the_publication_starts() {
     let dir = tempfile::tempdir().unwrap();
@@ -1329,6 +1314,7 @@ async fn a_failed_open_after_the_publication_starts() {
     let faulty = Arc::new(FailingReads {
         inner: store.clone(),
         failing: Default::default(),
+        pause: Default::default(),
     });
     let (reached, resume) = (
         Arc::new(tokio::sync::Notify::new()),
@@ -1351,7 +1337,7 @@ async fn a_failed_open_after_the_publication_starts() {
         .await
         .unwrap();
     *starter.source.fail_writer.lock().unwrap() = Some(anyhow::anyhow!("an injected open error"));
-    faulty.failing.lock().unwrap().push(LEASE.to_owned());
+    faulty.failing.lock().unwrap().push(INPUT.to_owned());
     resume.notify_one();
     starting.await.unwrap().unwrap();
     assert!(paused.hooks.started_after.lock().unwrap().is_none());
@@ -1362,9 +1348,9 @@ async fn a_failed_open_after_the_publication_starts() {
 }
 
 /// A member joins after the cluster claim and before any bootstrap decision. It claims nothing
-/// and waits. Without a decision it fails after `STALE`. When an ordinary voter bootstraps the
-/// cluster, it opens. When a voter claims a restore and writes rows, it opens only after the
-/// marker exists.
+/// and waits. Without a decision it fails after `JOIN_WAIT`. When an ordinary voter bootstraps
+/// the cluster, it opens. When a voter claims a restore and writes rows, it opens only after the
+/// marker exists, also after `JOIN_WAIT`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_join_waits_for_the_bootstrap_decision() {
     let claimed = || async {
@@ -1377,7 +1363,7 @@ async fn a_join_waits_for_the_bootstrap_decision() {
     let store = claimed().await;
     let started = Instant::now();
     let error = open_join(store.clone()).await.err().unwrap();
-    assert!(started.elapsed() >= STALE);
+    assert!(started.elapsed() >= JOIN_WAIT);
     assert!(
         format!("{error:#}").contains("no bootstrap yet"),
         "{error:#}"
@@ -1387,7 +1373,7 @@ async fn a_join_waits_for_the_bootstrap_decision() {
 
     let store = claimed().await;
     let joining = tokio::spawn(open_join(store.clone()));
-    tokio::time::sleep(STALE / 3).await;
+    tokio::time::sleep(JOIN_WAIT / 3).await;
     assert!(!joining.is_finished());
     let ordinary = open_shared(store.clone()).await;
     joining.await.unwrap().unwrap().close().await.unwrap();
@@ -1399,7 +1385,7 @@ async fn a_join_waits_for_the_bootstrap_decision() {
     let store = claimed().await;
     let started = Instant::now();
     let joining = tokio::spawn(open_join(store.clone()));
-    tokio::time::sleep(STALE / 3).await;
+    tokio::time::sleep(JOIN_WAIT / 3).await;
     assert!(!joining.is_finished());
     let slow = checked(
         &path,
@@ -1413,7 +1399,7 @@ async fn a_join_waits_for_the_bootstrap_decision() {
     let joined = joining.await.unwrap().unwrap();
     let marker = member(store).marker().await;
     assert_eq!(marker, Some(Some(slow.input.digest.clone())));
-    assert!(started.elapsed() > STALE * 2);
+    assert!(started.elapsed() > JOIN_WAIT * 2);
     restoring.await.unwrap().unwrap();
     joined.close().await.unwrap();
 }
@@ -1470,7 +1456,7 @@ async fn an_abandoned_restore_keeps_the_store_id_and_restores_another_image() {
         let relative = key.strip_prefix(&format!("{root}/")).unwrap();
         assert!(
             relative.starts_with("shared/state")
-                || [BOOTSTRAP_OP, INPUT, LEASE].contains(&relative)
+                || [BOOTSTRAP_OP, INPUT].contains(&relative)
                 || key == kept,
             "the guide does not name {relative}"
         );

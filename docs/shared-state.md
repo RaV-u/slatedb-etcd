@@ -96,8 +96,7 @@ The design depends on these rules. Later sections refer to them by number.
     shared/owner.json          cluster claim, quota, voters, and store ID, PutMode::Create
     shared/bootstrap.json      written once after the first checkpoint, PutMode::Create
     shared/bootstrap-op.json   the one bootstrap operation: empty, or a snapshot restore
-    shared/restore-input.json  the snapshot digest, row count, and membership of a restore
-    shared/restore-lease.json  the member that writes the rows of a restore
+    shared/restore-input.json  the snapshot digest, row count, membership, and writer of a restore
     shared/state/              the one SlateDB: manifest/, compacted/, wal/ fence files
     shared/state/.probe/       scratch objects of the write probe before a promotion
     member-<id>/binding.json   member identity, no state

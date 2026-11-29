@@ -126,11 +126,13 @@ A backup above a limit returns ResourceExhausted; retry it later. When base swit
 kept segments above the limit, the oldest backup ends with Unavailable.
 See [backups](shared-state.md#backups).
 A restore checks the file in one pass and then writes 4 MiB batches. It writes the rows once into
-the shared database. The second pass must read a file with the checked digest. Another member
-with the same file continues a stopped restore. The restored Raft log starts at N, the copied row
-count plus one. Endpoint status can show a higher applied index after the election. KV responses
-retain the snapshot's MVCC revision until the next modifying transaction. A member serves no
-request until its restore completes, so give startup probes and service start timeouts that time.
+the shared database. The second pass must read a file with the checked digest. Only the member
+that created the restore input writes the rows. The other members wait for it. If it stops, start
+it again with the same file. It continues after the last stored row. The restored Raft log starts
+at N, the copied row count plus one. Endpoint status can show a higher applied index after the
+election. KV responses retain the snapshot's MVCC revision until the next modifying transaction.
+A member serves no request until its restore completes, so give startup probes and service start
+timeouts that time.
 See [the shared restore](shared-state-guide.md#operations).
 
 Downgrade authenticates the administrator and returns Unimplemented.

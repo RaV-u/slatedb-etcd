@@ -977,9 +977,9 @@ async fn a_restore_after_an_ordinary_bootstrap_fails() {
 
 /// A restore stops after its completion batch, or after its checkpoint, before its marker. An
 /// ordinary server start never serves the empty base while the restore claim is pending. After
-/// the completion batch it fails once the lease is stale. After the checkpoint it completes the
-/// marker with the snapshot digest and starts. A retry of the same snapshot then succeeds, and
-/// an ordinary start follows the restore.
+/// the completion batch it waits for the marker. After the checkpoint it completes the marker
+/// with the snapshot digest and starts. A retry of the same snapshot then succeeds, and an
+/// ordinary start follows the restore.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_ordinary_start_resolves_a_stopped_restore() {
     use crate::state::shared::{Hooks, Stop};
@@ -1011,15 +1011,12 @@ async fn an_ordinary_start_resolves_a_stopped_restore() {
             dir.path(),
             crate::object::Config::Test(store.clone(), "root".into()),
         );
-        let started = tokio::time::timeout(
-            Duration::from_secs(30),
-            crate::server::Server::start(config.clone()),
-        )
-        .await
-        .unwrap();
+        let limit = Duration::from_secs(if checkpointed { 30 } else { 3 });
+        let started =
+            tokio::time::timeout(limit, crate::server::Server::start(config.clone())).await;
         let digest = restore.digest().to_owned();
         if checkpointed {
-            let server = started.unwrap();
+            let server = started.unwrap().unwrap();
             server.wait_ready(Duration::from_secs(15)).await.unwrap();
             server.shutdown().await.unwrap();
             assert_eq!(
@@ -1027,8 +1024,7 @@ async fn an_ordinary_start_resolves_a_stopped_restore() {
                 Some(digest.clone())
             );
         } else {
-            let error = started.err().unwrap();
-            assert!(format!("{error:#}").contains("pending"), "{error:#}");
+            assert!(started.is_err(), "the start did not wait for the restore");
             assert!(!source.bootstrapped().await.unwrap());
         }
         // The same snapshot restores with success at either boundary.

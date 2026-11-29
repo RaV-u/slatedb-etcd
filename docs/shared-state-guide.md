@@ -27,8 +27,7 @@ it.
     shared/owner.json          the cluster claim: quota, initial voters, and store ID
     shared/bootstrap.json      written once after the first checkpoint
     shared/bootstrap-op.json   the one bootstrap operation: empty, or a snapshot restore
-    shared/restore-input.json  the snapshot digest, row count, and membership of a restore
-    shared/restore-lease.json  the member that writes the rows of a restore
+    shared/restore-input.json  the snapshot digest, row count, membership, and writer of a restore
     shared/state/              the one SlateDB: manifest/, compacted/, checkpoints
     member-<id>/binding.json   the member identity. It holds no state.
 ```
@@ -204,21 +203,21 @@ has no size limit. Each row has the 64 MiB limit of a backup.
 
 1. Before any writer opens, a member claims the one bootstrap operation,
    `shared/bootstrap-op.json`, as a restore with the snapshot SHA-256 digest.
-2. It then creates `shared/restore-input.json`. The input records the digest, the row count, the
-   membership row, the alarm owner, and the transform rules. Every later attempt uses the input,
+2. It then creates `shared/restore-input.json` with a create-only put. The input records the
+   digest, the row count, the membership row, the alarm owner, the transform rules, and the
+   writer. The writer is the member that created the input. Every later attempt uses the input,
    not its own flags.
-3. One member at a time holds `shared/restore-lease.json` and writes. It writes the rows in 4 MiB
-   batches and flushes every 64 MiB or 10 s. Each batch also stores its last row number and the
-   SHA-256 of the file through that row.
+3. Only the writer writes. It writes the rows in 4 MiB batches and flushes every 64 MiB or 10 s.
+   Each batch also stores its last row number and the SHA-256 of the file through that row.
 4. A last batch stores the apply marker at N, the copied row count plus one, with the membership
    and the logical size. The member then publishes the checkpoint at N and writes the bootstrap
    marker with the digest.
-5. The owner renews the lease every 10 s, but only after it read file bytes or flushed rows.
-   Another member with the same file takes over a lease that stays unchanged for 60 s. It reads
-   the file through the last stored row, compares the digest, and continues after that row.
-6. A member without the restore flag, also a joining member, waits while the lease changes. It
-   fails after 60 s without a change. If the restore already created its checkpoint, the member
-   writes the marker and opens on that checkpoint. Otherwise an ordinary start claims an empty
+5. The other members with the same file wait for the marker. No member takes over from a
+   writer that stopped. A restart of the writer with the same file reads the file through the
+   last stored row, compares the digest, and continues after that row.
+6. A member without the restore flag, also a joining member, waits for the marker of a pending
+   restore. If the restore already created its checkpoint, the member writes the marker and
+   opens on that checkpoint. Without a restore claim, an ordinary start claims an empty
    bootstrap. A joining member never claims it. Before any claim exists, it waits up to 60 s for
    the initial members to decide, and then fails. Start it again later.
 7. Once the marker exists, a start reads only the marker. It does not read the restore objects
@@ -230,9 +229,13 @@ The restored Raft log starts at N. Endpoint status can show a higher applied ind
 election. KV responses retain the snapshot's MVCC revision until the next modifying transaction.
 
 A member serves no request until the restore completes. A large file takes minutes to check and
-to write, so give startup probes and service start timeouts that time. A stopped member can start
-the same restore again while its Raft log is empty. It waits up to 60 s for the lease of its
-stopped attempt to go stale.
+to write, so give startup probes and service start timeouts that time.
+
+If the writer stops, the other members wait without a time limit. Start the writer again with the
+same file and member directory while its Raft log is empty. It continues after the last stored
+row at once. The `writer` field of `shared/restore-input.json` names the writer. The waiting
+members also log it. If the writer cannot start again, abandon the restore. A second process of
+the writer member fences the first one. The fenced process stops and does not open again.
 
 ### Abandon a partial restore
 
@@ -247,11 +250,11 @@ Make these checks first:
 3. `shared/bootstrap.json` is missing.
 
 Then delete every object under `shared/` except `shared/owner.json`: the `shared/state/` database
-and its `shared/state.*` objects, `shared/bootstrap-op.json`, `shared/restore-input.json`, and
-`shared/restore-lease.json`. Keep `shared/owner.json`, because the member directories recorded
-its store ID. Then start the restore again with the same member directories. The restore can
-use another snapshot file. Never delete `shared/` objects of a cluster that has a bootstrap
-marker: they hold the state of all members.
+and its `shared/state.*` objects, `shared/bootstrap-op.json`, and `shared/restore-input.json`.
+Keep `shared/owner.json`, because the member directories recorded its store ID. Then start the
+restore again with the same member directories. The restore can use another snapshot file. Never
+delete `shared/` objects of a cluster that has a bootstrap marker: they hold the state of all
+members.
 
 ## Failure modes
 
