@@ -449,18 +449,30 @@ async fn retention_keeps_the_checkpoint_of_a_live_base() {
     // A slow open still uses the second checkpoint. Retention keeps it and all newer ones.
     let pinned = bases.remove(1);
     drop(bases);
-    shared::retain(&state.admin, &source, &Default::default(), 2, None)
-        .await
-        .unwrap();
+    shared::retain(
+        &state.admin,
+        &source,
+        &Default::default(),
+        2,
+        epoch(&state).await,
+    )
+    .await
+    .unwrap();
     assert_eq!(count().await, 4);
     assert_eq!(
         pinned.get(b"meta/applied").await.unwrap().unwrap().as_ref(),
         2_u64.to_be_bytes()
     );
     drop(pinned);
-    shared::retain(&state.admin, &source, &Default::default(), 2, None)
-        .await
-        .unwrap();
+    shared::retain(
+        &state.admin,
+        &source,
+        &Default::default(),
+        2,
+        epoch(&state).await,
+    )
+    .await
+    .unwrap();
     assert_eq!(count().await, 2);
     state.close().await.unwrap();
 }
@@ -588,7 +600,7 @@ async fn a_stopped_retention_releases_its_choice() {
     // The first deletion writes the manifest and waits there, after the choice.
     faults.set(STALL_STATE_PUT);
     let reported = std::collections::HashSet::new();
-    let retention = shared::retain(&state.admin, &source, &reported, 2, None);
+    let retention = shared::retain(&state.admin, &source, &reported, 2, epoch(&state).await);
     let stopped = tokio::time::timeout(Duration::from_millis(500), retention).await;
     assert!(stopped.is_err(), "retention did not wait at its deletion");
     faults.set(0);
@@ -606,17 +618,29 @@ async fn an_open_in_flight_keeps_its_checkpoint() {
     let source = state.shared.source.clone();
     // The open reserved its checkpoint and waits for storage.
     let opening = source.reserve_open(views[0].1).unwrap();
-    shared::retain(&state.admin, &source, &Default::default(), 2, None)
-        .await
-        .unwrap();
+    shared::retain(
+        &state.admin,
+        &source,
+        &Default::default(),
+        2,
+        epoch(&state).await,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         shared::view_checkpoints(&state.admin).await.unwrap().len(),
         5
     );
     drop(opening);
-    shared::retain(&state.admin, &source, &Default::default(), 2, None)
-        .await
-        .unwrap();
+    shared::retain(
+        &state.admin,
+        &source,
+        &Default::default(),
+        2,
+        epoch(&state).await,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         shared::view_checkpoints(&state.admin).await.unwrap().len(),
         2
@@ -1031,21 +1055,15 @@ async fn a_fenced_writer_deletes_no_checkpoint() {
     assert!(new_epoch > old_epoch);
     let pinned = std::collections::HashSet::from([views[0].1]);
     // The deposed publisher resumes its retention. It deletes nothing.
-    shared::retain(
-        &state.admin,
-        &source,
-        &Default::default(),
-        2,
-        Some(old_epoch),
-    )
-    .await
-    .unwrap();
+    shared::retain(&state.admin, &source, &Default::default(), 2, old_epoch)
+        .await
+        .unwrap();
     assert_eq!(
         shared::view_checkpoints(&state.admin).await.unwrap().len(),
         5
     );
     // The successor keeps the reported pin and deletes the others.
-    shared::retain(&state.admin, &source, &pinned, 2, Some(new_epoch))
+    shared::retain(&state.admin, &source, &pinned, 2, new_epoch)
         .await
         .unwrap();
     let left: Vec<_> = shared::view_checkpoints(&state.admin)
@@ -1609,4 +1627,10 @@ fn s3() -> crate::object::S3 {
         prefix: "tests".into(),
         allow_http: true,
     }
+}
+
+/// The writer epoch in the manifest of `state`.
+async fn epoch(state: &StateMachine) -> u64 {
+    let manifest = state.admin.read_manifest(None).await.unwrap();
+    manifest.unwrap().writer_epoch()
 }

@@ -518,14 +518,14 @@ pub(crate) fn retired(
 /// reported. Other checkpoints are not ours.
 ///
 /// Deletion writes the manifest without an epoch check, so a deposed writer could delete a
-/// checkpoint that the new leader's members pin. With `epoch`, retention reads the manifest
-/// before each deletion and stops when another writer holds a newer epoch.
+/// checkpoint that the new leader's members pin. Retention thus reads the manifest before each
+/// deletion and stops when another writer than the one at `epoch` holds it.
 pub(crate) async fn retain(
     admin: &slatedb::admin::Admin,
     source: &Source,
     reported: &HashSet<uuid::Uuid>,
     keep: usize,
-    epoch: Option<u64>,
+    epoch: u64,
 ) -> Result<()> {
     let views: Vec<_> = view_checkpoints(admin)
         .await?
@@ -536,18 +536,16 @@ pub(crate) async fn retain(
     let retiring = source.begin_retire(&views, reported, keep);
     let mut result = Ok(());
     for id in &retiring.ids {
-        if let Some(epoch) = epoch {
-            let current = admin.read_manifest(None).await.map_err(anyhow::Error::from);
-            match current.map(|manifest| manifest.map(|manifest| manifest.writer_epoch())) {
-                Ok(Some(current)) if current == epoch => {}
-                Ok(current) => {
-                    tracing::warn!(?current, epoch, "a newer writer holds the shared state");
-                    break;
-                }
-                Err(error) => {
-                    result = Err(error);
-                    break;
-                }
+        let current = admin.read_manifest(None).await.map_err(anyhow::Error::from);
+        match current.map(|manifest| manifest.map(|manifest| manifest.writer_epoch())) {
+            Ok(Some(current)) if current == epoch => {}
+            Ok(current) => {
+                tracing::warn!(?current, epoch, "a newer writer holds the shared state");
+                break;
+            }
+            Err(error) => {
+                result = Err(error);
+                break;
             }
         }
         if let Err(error) = admin.delete_checkpoint(*id).await {

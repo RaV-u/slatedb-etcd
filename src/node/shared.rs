@@ -721,8 +721,7 @@ impl Publication {
         source: &Source,
         reported: &HashSet<uuid::Uuid>,
     ) -> Result<()> {
-        crate::state::shared::retain(admin, source, reported, KEEP_CHECKPOINTS, Some(self.epoch))
-            .await
+        crate::state::shared::retain(admin, source, reported, KEEP_CHECKPOINTS, self.epoch).await
     }
 }
 

@@ -339,16 +339,16 @@ impl RaftStorage {
     }
 
     /// Adopt a shared-state checkpoint as the snapshot record, as a Raft snapshot restore does.
+    /// The caller adopts only a checkpoint that the log does not hold with its term. See
+    /// `Node::align_log`.
     ///
-    /// - If the log holds the snapshot index with the snapshot term, keep the later entries and
-    ///   the commit index when it is higher.
-    /// - If the term differs and the index is above the commit index, discard the whole log. An
-    ///   entry above a mismatched index can come from a deposed term.
-    /// - If the term differs at or below the commit index, two committed prefixes disagree.
-    ///   Return an error and change nothing.
+    /// - If the index is above the commit index, discard the whole log. An entry above a
+    ///   mismatched index can come from a deposed term.
+    /// - At or below the commit index, two committed prefixes disagree. Return an error and
+    ///   change nothing.
     ///
-    /// One synced batch stores the record, its ConfState, the commit `max(commit, index)`, and
-    /// the log change. A crash leaves the old log or the new boundary.
+    /// One synced batch stores the record, its ConfState, the commit `index`, and the log change.
+    /// A crash leaves the old log or the new boundary.
     pub fn adopt(&mut self, snapshot: &Snapshot) -> Result<()> {
         let index = snapshot.get_metadata().index;
         let term = snapshot.get_metadata().term;
@@ -357,19 +357,14 @@ impl RaftStorage {
             !snapshot.data.is_empty(),
             "adopted snapshot has no descriptor"
         );
-        let keep = index <= self.last_index()? && self.term(index).ok() == Some(term);
         ensure!(
-            keep || index > self.hard_state.commit,
+            index > self.hard_state.commit,
             "committed log term at {index} differs from checkpoint term {term}"
         );
         let mut hard_state = self.hard_state;
-        hard_state.commit = hard_state.commit.max(index);
+        hard_state.commit = index;
         let mut batch = LogBatch::default();
-        if keep {
-            batch.add_command(GROUP, EngineCommand::Compact { index: index + 1 });
-        } else {
-            batch.add_command(GROUP, EngineCommand::Clean);
-        }
+        batch.add_command(GROUP, EngineCommand::Clean);
         // A clean removes the group's keys too, so the batch stores them again.
         batch.put(GROUP, IDENTITY.to_vec(), self.identity.clone())?;
         batch.put_value::<ProstCodec, _>(GROUP, HARD_STATE.to_vec(), &hard_state)?;
@@ -635,29 +630,6 @@ mod checkpoint_tests {
             store.last_index().unwrap(),
             store.commit_index(),
         )
-    }
-
-    /// Adopt checkpoint 100 with applied 90 and commit 110. The matching log keeps 101..=120 and
-    /// the higher commit, also after a crash right after the batch.
-    #[test]
-    fn adopt_keeps_a_matching_suffix_and_a_higher_commit() {
-        let root = tempfile::tempdir().unwrap();
-        let mut store = term_one_log(root.path(), 120, 110);
-        let snapshot = image_snapshot(100, 1);
-        store.adopt(&snapshot).unwrap();
-        assert_eq!(bounds(&store), (101, 120, 110));
-        drop(store);
-        let store = RaftStorage::open(root.path(), 1, "test", vec![1]).unwrap();
-        assert_eq!(bounds(&store), (101, 120, 110));
-        assert_eq!(store.recovery_snapshot(), &snapshot);
-        assert_eq!(store.term(100).unwrap(), 1);
-        assert_eq!(
-            store
-                .entries(101, 111, None, GetEntriesContext::empty(false))
-                .unwrap()
-                .len(),
-            10
-        );
     }
 
     /// A mismatched term above the commit discards the whole log. A crash after the batch keeps
