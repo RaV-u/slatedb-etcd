@@ -225,6 +225,8 @@ Each case runs on three service members and on reference etcd, and all pass on b
 Most cases share one cluster per backend and delete all keys first.
 Two progress cases share a cluster with a 1 s progress interval.
 Three cases watch from revision 1, so each starts a new cluster.
+The storage test refuses `SLATEDB_DOWNSTREAM_ENDPOINTS`, so it never deletes keys on a supplied
+cluster.
 The watch cache `WatchFromZero` case is not included, because it changes unexported fields.
 Upstream skips eight `List` subtests for the watch cache on each backend.
 These skips mark the report as not complete.

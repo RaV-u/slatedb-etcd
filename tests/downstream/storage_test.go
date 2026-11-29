@@ -145,6 +145,11 @@ type storageCase struct {
 
 // Call Kubernetes' original storage tests against its real etcd3 store and its watch cache.
 func TestKubernetesStorage(t *testing.T) {
+	// The cases delete every key and need clusters with their own settings. They run only on
+	// clusters that this suite creates, never on supplied endpoints.
+	if os.Getenv("SLATEDB_DOWNSTREAM_ENDPOINTS") != "" {
+		t.Fatal("unset SLATEDB_DOWNSTREAM_ENDPOINTS: the storage cases delete every key")
+	}
 	for _, kind := range []string{"service", "etcd"} {
 		t.Run(kind, func(t *testing.T) {
 			apis := map[int]*clientv3.Client{}
