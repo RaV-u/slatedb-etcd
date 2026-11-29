@@ -121,6 +121,32 @@ class GoResults(unittest.TestCase):
 
 
 class SourceCoverage(unittest.TestCase):
+    def test_changed_test_files_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp)
+            git = ["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid"]
+            subprocess.run(["git", "init", "-q"], cwd=source, check=True)
+            test = source / "kv_test.go"
+            test.write_text("package kv\n\nfunc TestAlarm(t *testing.T) {}\n")
+            subprocess.run(["git", "add", "kv_test.go"], cwd=source, check=True)
+            subprocess.run([*git, "commit", "-q", "-m", "pin"], cwd=source, check=True)
+            self.assertEqual([row["name"] for row in upstream_tests(source, set())], ["TestAlarm"])
+            # A renamed test with HEAD unchanged: unstaged, then staged.
+            test.write_text("package kv\n\nfunc TestAlarmRenamed(t *testing.T) {}\n")
+            with self.assertRaises(ValueError):
+                upstream_tests(source, set())
+            subprocess.run(["git", "add", "kv_test.go"], cwd=source, check=True)
+            with self.assertRaises(ValueError):
+                upstream_tests(source, set())
+            subprocess.run(["git", "reset", "-q", "--hard"], cwd=source, check=True)
+            (source / "new_test.go").write_text("package kv\n")
+            with self.assertRaises(ValueError):
+                upstream_tests(source, set())
+            (source / "new_test.go").unlink()
+            # Other files may change, for example generated failpoints.
+            (source / "kv.go").write_text("package kv\n")
+            self.assertEqual(len(upstream_tests(source, set())), 1)
+
     def test_suite_matches_pinned_checkout(self):
         source = checked_source(ROOT / "reference/etcd")
         files = subprocess.check_output(["git", "ls-files", "*_test.go"], cwd=source,

@@ -15,12 +15,26 @@ ROOT = Path(__file__).resolve().parents[1]
 INVENTORY = ROOT / "tests/upstream/etcd-inventory.json"
 
 
+def require_clean_tests(source):
+    """Reject staged, unstaged, and untracked Go test files in the checkout.
+
+    The pin names a commit, not the working tree. A changed test file would change the tests
+    that run, and the discovered list, while HEAD still matches the pin.
+    """
+    changed = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all",
+                                       "--", "*_test.go"], cwd=source, text=True)
+    if changed:
+        raise ValueError(f"{source} has changed test files; restore the pinned checkout:\n"
+                         + changed)
+
+
 def checked_source(path):
     source = path.resolve()
     revision = json.loads(INVENTORY.read_text())["revision"]
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
     if head != revision:
         raise ValueError(f"Expected etcd {revision}, found {head}")
+    require_clean_tests(source)
     return source
 
 
@@ -32,6 +46,7 @@ def upstream_tests(source, imported=None):
     """
     if imported is None:
         imported = {item["source"] for item in json.loads(INVENTORY.read_text())["imports"]}
+    require_clean_tests(source)
     files = subprocess.check_output(["git", "ls-files", "*_test.go"], cwd=source,
                                     text=True).splitlines()
     tests = []
