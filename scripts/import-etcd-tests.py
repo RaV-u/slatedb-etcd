@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import subprocess
 
-from upstream_source import test_counts, upstream_tests
+from upstream_source import require_clean_tests, test_counts, upstream_tests
 
 PIN = "a0614505aff9b8ff469e9c59c2d979a5936d13f4"
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,6 +22,8 @@ def main():
                                        text=True).strip()
     if revision != PIN:
         raise SystemExit(f"Expected etcd v3.6.5 at {PIN}; found {revision}")
+    # Check the source before the first write, so a changed checkout leaves no partial import.
+    require_clean_tests(source)
     target = ROOT / "tests/compat"
     copied = []
     for path in sorted((source / "tests/common").glob("*.go")):

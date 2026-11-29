@@ -12,6 +12,8 @@ from unittest import mock
 
 from upstream_source import INVENTORY, ROOT, checked_source, test_counts, upstream_tests
 
+GIT = ["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid"]
+
 
 def load(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
@@ -120,16 +122,42 @@ class GoResults(unittest.TestCase):
                 self.assertEqual(result["passed"], matched)
 
 
+def committed_repository(path, files):
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=path, check=True)
+    for name, text in files.items():
+        (path / name).parent.mkdir(parents=True, exist_ok=True)
+        (path / name).write_text(text)
+    subprocess.run(["git", "add", "-A"], cwd=path, check=True)
+    subprocess.run([*GIT, "commit", "-q", "-m", "pin"], cwd=path, check=True)
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=path, text=True).strip()
+
+
 class SourceCoverage(unittest.TestCase):
+    def test_import_from_a_changed_checkout_writes_nothing(self):
+        importer = load("import_tests", ROOT / "scripts/import-etcd-tests.py")
+        with tempfile.TemporaryDirectory() as temp:
+            source, destination = Path(temp) / "etcd", Path(temp) / "repo"
+            test = "tests/common/alarm_test.go"
+            pin = committed_repository(source, {test: "package common\n\nfunc TestAlarm() {}\n"})
+            committed_repository(destination, {
+                "tests/compat/upstream_common_alarm_test.go": "package compat\n",
+                "tests/upstream/etcd-inventory.json": "{}\n"})
+            (source / test).write_text("package common\n\nfunc TestAlarmRenamed() {}\n")
+            with mock.patch.object(importer, "PIN", pin), \
+                    mock.patch.object(importer, "ROOT", destination), \
+                    mock.patch.object(sys, "argv", ["import", "--source", str(source)]):
+                with self.assertRaisesRegex(ValueError, "changed test files"):
+                    importer.main()
+            status = subprocess.check_output(["git", "status", "--porcelain"], cwd=destination,
+                                             text=True)
+            self.assertEqual(status, "")
+
     def test_changed_test_files_are_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
             source = Path(temp)
-            git = ["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid"]
-            subprocess.run(["git", "init", "-q"], cwd=source, check=True)
+            committed_repository(source, {"kv_test.go": "package kv\n\nfunc TestAlarm() {}\n"})
             test = source / "kv_test.go"
-            test.write_text("package kv\n\nfunc TestAlarm(t *testing.T) {}\n")
-            subprocess.run(["git", "add", "kv_test.go"], cwd=source, check=True)
-            subprocess.run([*git, "commit", "-q", "-m", "pin"], cwd=source, check=True)
             self.assertEqual([row["name"] for row in upstream_tests(source, set())], ["TestAlarm"])
             # A renamed test with HEAD unchanged: unstaged, then staged.
             test.write_text("package kv\n\nfunc TestAlarmRenamed(t *testing.T) {}\n")
