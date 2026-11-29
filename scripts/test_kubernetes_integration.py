@@ -18,20 +18,24 @@ runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
 
 
-def event(package, action, test=None, output=None):
-    value = {"Action": action, "Package": package}
-    if test:
-        value["Test"] = test
-    if output is not None:
-        value["Output"] = output
-    return json.dumps(value) + "\n"
+def passed(test):
+    return [("run", test), ("pass", test)]
+
+
+def failed(test, message="different error"):
+    return [("run", test), ("output", test, f"    a_test.go:1: {message}\n"), ("fail", test)]
+
+
+def default(package, backend):
+    """Return the events, the test exit code, and the test2json exit code of one fake run."""
+    return passed("TestA"), 0, 0
 
 
 class Fakes:
-    """Fake members and test runs. `fail` maps (package, backend) to a failed test name."""
+    """Fake members and test runs. `script(package, backend)` gives the result of each run."""
 
-    def __init__(self, fail=None, start_error=None):
-        self.fail, self.start_error, self.directories = fail or {}, start_error, []
+    def __init__(self, script=default, start_error=None):
+        self.script, self.start_error, self.directories = script, start_error, []
 
     def start_cluster(self, stack, directory, executable, backend, *_):
         if self.start_error:
@@ -42,20 +46,13 @@ class Fakes:
         return ",".join(f"127.0.0.1:{port + i}" for i in range(3))
 
     def run_package(self, kubernetes, binary, package, url, log, args):
-        backend = log.parent.name
-        failed = self.fail.get((package, backend))
-        lines = [event(package, "output", output=f"etcd already running at {url}\n"),
-                 event(package, "run", "TestA"), event(package, "pass", "TestA")]
-        # The test that fails on one backend passes on the other.
-        lines += [event(package, "pass", name) for (other, where), name in self.fail.items()
-                  if other == package and where != backend]
-        if failed:
-            lines += [event(package, "output", failed, "    a_test.go:1: different error\n"),
-                      event(package, "fail", failed)]
-        elif package == "both":
-            lines += [event(package, "fail", "TestB")]
-        log.write_text("".join(lines))
-        return (1 if failed or package == "both" else 0), 1.0
+        events, code, converted = self.script(package, log.parent.name)
+        lines = [{"Action": "output", "Output": f"etcd already running at {url}\n"}]
+        for action, test, *output in events:
+            lines.append(dict({"Action": action, "Test": test},
+                              **({"Output": output[0]} if output else {})))
+        log.write_text("".join(json.dumps(dict(line, Package=package)) + "\n" for line in lines))
+        return code, converted, 1.0
 
 
 class Runner(unittest.TestCase):
@@ -64,7 +61,7 @@ class Runner(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.kubernetes = self.root / "kubernetes"
-        for package in ("good", "both", "apiserver/apply"):
+        for package in ("good", "other"):
             (self.kubernetes / "test/integration" / package).mkdir(parents=True)
         self.work = self.root / "work"
 
@@ -81,7 +78,11 @@ class Runner(unittest.TestCase):
                 mock.patch("builtins.print"):
             with self.assertRaises(SystemExit) as exit:
                 runner.main()
-        return exit.exception.code, json.loads((self.work / "summary.json").read_text())
+        return exit.exception.code, self.summary()
+
+    def summary(self):
+        runs = sorted(self.work.glob("run-*"), key=lambda p: int(p.name[4:]))
+        return json.loads((runs[-1] / "summary.json").read_text())
 
     def test_presets_select_all_53_packages_once(self):
         self.assertEqual(len(runner.expand("main")), 42)
@@ -104,43 +105,87 @@ class Runner(unittest.TestCase):
         self.assertEqual(summary["incomplete"], {"missing": "no such package"})
         self.assertIn("service", summary["packages"]["good"])
 
-    def test_exit_without_failed_test_is_incomplete(self):
-        fakes = Fakes()
-        run = fakes.run_package
+    def test_exit_one_without_failed_test_is_incomplete(self):
+        def script(package, backend):
+            return passed("TestA"), (1 if backend == "service" else 0), 0
 
-        def crash(kubernetes, binary, package, url, log, args):
-            run(kubernetes, binary, package, url, log, args)
-            return (2 if log.parent.name == "service" else 0), 1.0
-
-        fakes.run_package = crash
-        code, summary = self.main(fakes, "good")
+        code, summary = self.main(Fakes(script), "good")
         self.assertEqual(code, 1)
-        self.assertEqual(summary["incomplete"], {"good": "service: exit 2 without a failed test"})
+        self.assertEqual(summary["incomplete"], {"good": "service: exit 1 without a failed test"})
+
+    def test_interrupted_binary_with_a_shared_failure_is_incomplete(self):
+        # Both backends fail TestA. The service process stops during TestB.
+        def script(package, backend):
+            if backend == "etcd":
+                return failed("TestA") + passed("TestB"), 1, 0
+            return failed("TestA") + [("run", "TestB")], 2, 0
+
+        code, summary = self.main(Fakes(script), "good")
+        self.assertEqual(code, 1)
+        self.assertFalse(summary["complete"])
+        self.assertFalse(summary["passed"])
+        self.assertEqual(summary["incomplete"], {"good": "service: no result for TestB"})
+
+    def test_abnormal_exit_after_all_results_is_incomplete(self):
+        def script(package, backend):
+            return failed("TestA"), (-9 if backend == "service" else 1), 0
+
+        code, summary = self.main(Fakes(script), "good")
+        self.assertEqual(code, 1)
+        self.assertEqual(summary["incomplete"], {"good": "service: abnormal exit -9"})
+
+    def test_test2json_error_is_incomplete(self):
+        def script(package, backend):
+            return passed("TestA"), 0, (1 if backend == "etcd" else 0)
+
+        code, summary = self.main(Fakes(script), "good")
+        self.assertEqual(code, 1)
+        self.assertEqual(summary["incomplete"], {"good": "etcd: test2json exit 1"})
 
     def test_service_only_failure_fails_a_complete_run(self):
-        fakes = Fakes(fail={("apiserver/apply", "service"): "TestLarge"})
-        code, summary = self.main(fakes, "apiserver/apply,both")
+        def script(package, backend):
+            if package == "good":
+                return (failed("TestLarge") if backend == "service" else passed("TestLarge")), \
+                    (1 if backend == "service" else 0), 0
+            # A failure on both backends is not a service-only failure.
+            return failed("TestB"), 1, 0
+
+        code, summary = self.main(Fakes(script), "good,other")
         self.assertEqual(code, 1)
         self.assertTrue(summary["complete"])
         self.assertEqual([(r["package"], r["test"]) for r in summary["service_only"]],
-                         [("apiserver/apply", "TestLarge")])
+                         [("good", "TestLarge")])
         self.assertEqual(summary["service_only"][0]["message"], "a_test.go:1: different error")
 
     def test_start_error_still_writes_the_summary(self):
         error = RuntimeError("Cluster did not become healthy")
         with self.assertRaises(RuntimeError):
             self.main(Fakes(start_error=error), "good")
-        summary = json.loads((self.work / "summary.json").read_text())
+        summary = self.summary()
         self.assertEqual(summary["incomplete"], {"good": "not run"})
         self.assertFalse(summary["passed"])
 
-    def test_repeated_run_starts_on_empty_directories(self):
+    def test_files_in_the_work_directory_are_preserved(self):
+        planted = self.work / "etcd" / "notes"
+        planted.parent.mkdir(parents=True)
+        planted.write_text("user notes")
+        (self.work / "summary.json").write_text("user summary")
+        code, _ = self.main(Fakes(), "good")
+        self.assertEqual(code, 0)
+        self.assertEqual(planted.read_text(), "user notes")
+        self.assertEqual((self.work / "summary.json").read_text(), "user summary")
+        self.assertTrue((self.work / "run-1" / runner.SENTINEL).is_file())
+
+    def test_repeated_run_uses_a_new_directory(self):
         self.main(Fakes(), "good")
-        (self.work / "service" / "data-0" / "stale").write_text("old member data")
+        stale = self.work / "run-1" / "service" / "data-0" / "stale"
+        stale.write_text("old member data")
         fakes = Fakes()
         code, _ = self.main(fakes, "good")
         self.assertEqual(code, 0)
         self.assertEqual(fakes.directories, [[], []])
+        self.assertTrue((self.work / "run-2" / "summary.json").is_file())
+        self.assertEqual(stale.read_text(), "old member data")
 
     def test_bad_arguments_are_rejected(self):
         for flags in (["--backends", "etcd,other"], ["--packages", ","]):

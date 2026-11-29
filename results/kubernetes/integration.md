@@ -209,12 +209,13 @@ This report used two commands, each with its own `--work` directory. The first s
 `--packages main` (42 packages). The second selected `--packages extra` (11 packages).
 A rerun of the failed tests added `--run` and selected three packages.
 
-Each run deletes the member data and logs of an earlier run in its work directory.
-The exit status is 1 for an incomplete comparison or a service-only failure.
+Each run creates a new `run-N` directory below `--work`, with new member data. The script deletes
+no files. The exit status is 1 for an incomplete comparison or a service-only failure.
 A comparison is incomplete if a package is missing, does not build, or has no usable result.
-`summary.json` lists these packages under `incomplete`.
+A test that started without a final result, an abnormal exit, or a test2json error leaves no
+usable result. `summary.json` lists these packages under `incomplete`.
 
-Raw `test2json` logs and `summary.json` go to `tmp/kubernetes-integration/`. One package log can
-exceed 600 MB. The raw logs of this report are not in the repository.
+Raw `test2json` logs and `summary.json` go to `tmp/kubernetes-integration/run-N/`.
+One package log can exceed 600 MB. The raw logs of this report are not in the repository.
 
 Passing these tests does not make the service a supported Kubernetes backend.

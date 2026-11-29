@@ -6,8 +6,8 @@ names the external etcd. The script starts two three-member clusters: etcd from 
 release binary, and the service on one RustFS server. It builds each test package once, then runs
 it on each backend in turn, so that both backends see the same host load.
 
-Raw `test2json` logs and `summary.json` go to `--work`. Each run deletes the cluster data and logs
-of an earlier run in that directory, and starts new clusters. The script prints a Markdown table and
+Each run creates a new `run-N` directory below `--work`, with new member data. It holds the raw
+`test2json` logs and `summary.json`. The script deletes no files. It prints a Markdown table and
 the tests that fail only on the service. Run it on a host with Go, from any directory:
 
     python3 scripts/rustfs_fixture.py -- python3 scripts/check-kubernetes-integration.py \\
@@ -15,7 +15,8 @@ the tests that fail only on the service. Run it on a host with Go, from any dire
 
 `--packages` takes package paths and the presets `main` (42 packages), `extra` (11), and `all`.
 The exit status is 0 only for a complete comparison without service-only failures. A comparison is
-incomplete if a package is missing, does not build, or has no usable result on a backend.
+incomplete if a package is missing, does not build, or has no usable result on a backend. A test
+that started without a final result, an abnormal exit, or a test2json error leaves no usable result.
 `summary.json` lists these packages under `incomplete`, also after an error.
 """
 
@@ -27,7 +28,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -38,6 +38,7 @@ from upstream_source import start_cluster
 ROOT = Path(__file__).resolve().parents[1]
 KUBERNETES_TAG = "v1.34.1"
 QUOTA = 8 * 1024 * 1024 * 1024  # The quota that the Kubernetes test etcd uses.
+SENTINEL = ".kubernetes-integration-run"
 # The etcd storage packages come first.
 PACKAGES = [
     "etcd", "apiserver", "apimachinery", "apimachinery/apply", "controlplane",
@@ -81,7 +82,10 @@ def build(kubernetes, package, output):
 
 
 def run_package(kubernetes, binary, package, url, log, args):
-    """Run one test binary through test2json. Return the exit code and the run time."""
+    """Run one test binary through test2json.
+
+    Return the exit codes of the test binary and of test2json, and the run time.
+    """
     command = [binary, "-test.v=test2json", "-test.count=1", "-test.timeout=" + args.timeout]
     if args.run:
         command.append("-test.run=" + args.run)
@@ -96,8 +100,8 @@ def run_package(kubernetes, binary, package, url, log, args):
                                 stdout=converter.stdin, stderr=subprocess.STDOUT, env=env)
         converter.stdin.close()
         code = test.wait()
-        converter.wait()
-    return code, time.monotonic() - started
+        converted = converter.wait()
+    return code, converted, time.monotonic() - started
 
 
 def failure_message(lines):
@@ -108,7 +112,7 @@ def failure_message(lines):
 
 def summarize(log, url):
     """Count the final result of each test and keep the output of each failed test."""
-    results, output, package_output = {}, {}, []
+    results, output, package_output, started = {}, {}, [], set()
     for line in log.read_text(errors="replace").splitlines():
         try:
             event = json.loads(line)
@@ -117,6 +121,8 @@ def summarize(log, url):
         name, action = event.get("Test"), event.get("Action")
         if action == "output":
             (output.setdefault(name, []) if name else package_output).append(event["Output"])
+        elif name and action == "run":
+            started.add(name)
         elif name and action in ("pass", "fail", "skip"):
             results[name] = action
     names = set(results)
@@ -128,6 +134,8 @@ def summarize(log, url):
         "top": dict(Counter(top.values())),
         "leaf": dict(Counter(leaves.values())),
         "results": results,
+        # A test without a final result stopped with its process, for example at a crash.
+        "unfinished": sorted(started - set(results)),
         "failures": {name: failure_message(output.get(name, []))
                      for name, result in results.items() if result == "fail"},
         # A missing line means that EtcdMain could not reach the backend and started its own etcd.
@@ -190,9 +198,16 @@ def incomplete(summary, packages, backends):
                 reason = "did not use the external backend"
             elif not run["healthy_after"]:
                 reason = "members unhealthy after the package"
-            elif run["exit_code"] != 0 and not run["top"].get("fail"):
-                # For example a package timeout, a panic, or a leak check of EtcdMain.
-                reason = f"exit {run['exit_code']} without a failed test"
+            elif run["converter_exit"] != 0:
+                reason = f"test2json exit {run['converter_exit']}"
+            elif run["unfinished"]:
+                reason = "no result for " + ", ".join(run["unfinished"][:5])
+            elif run["exit_code"] not in (0, 1):
+                # Go exits 1 for failed tests. Another status is a timeout, a signal, or a crash.
+                reason = f"abnormal exit {run['exit_code']}"
+            elif run["exit_code"] == 1 and "fail" not in run["results"].values():
+                # For example a leak check of EtcdMain after all tests passed.
+                reason = "exit 1 without a failed test"
             else:
                 continue
             reasons[package] = f"{backend}: {reason}"
@@ -240,12 +255,25 @@ def describe(kubernetes, executables, backends):
     }
 
 
-def reset(work, backends):
-    """Delete the member data, logs, and summary of an earlier run. Keep the test binaries."""
-    (work / "bin").mkdir(parents=True, exist_ok=True)
-    for backend in backends:
-        shutil.rmtree(work / backend, ignore_errors=True)
-    (work / "summary.json").unlink(missing_ok=True)
+def new_run(work):
+    """Create and return the next free `run-N` directory below `work`.
+
+    Each run gets new member data directories, so that a repeated command does not reuse old data.
+    The script never deletes a file. A sentinel file marks the directories that it created.
+    """
+    work.mkdir(parents=True, exist_ok=True)
+    number = 1 + max((int(p.name[4:]) for p in work.glob("run-*") if p.name[4:].isdigit()),
+                     default=0)
+    while True:
+        run = work / f"run-{number}"
+        try:
+            run.mkdir()
+        except FileExistsError:
+            number += 1
+            continue
+        (run / SENTINEL).write_text("Created by scripts/check-kubernetes-integration.py\n")
+        (run / "bin").mkdir()
+        return run
 
 
 def main():
@@ -274,7 +302,8 @@ def main():
     args.etcd = args.etcd.resolve()
     executables = {"etcd": args.etcd, "service": args.binary.resolve()}
     summary = describe(kubernetes, executables, backends)
-    reset(work, backends)
+    work = new_run(work)
+    print("Run directory:", work, flush=True)
     ctl = args.etcd.parent / "etcdctl"
     try:
         compare(summary, kubernetes, work, backends, packages, executables, ctl, args)
@@ -314,9 +343,10 @@ def compare(summary, kubernetes, work, backends, packages, executables, ctl, arg
             runs = summary["packages"].setdefault(package, {})
             for backend in backends:
                 log = work / backend / (package.replace("/", "_") + ".jsonl")
-                code, seconds = run_package(kubernetes, binary, package, urls[backend], log, args)
+                code, converted, seconds = run_package(kubernetes, binary, package,
+                                                       urls[backend], log, args)
                 runs[backend] = dict(summarize(log, urls[backend]), exit_code=code,
-                                     seconds=round(seconds), log=str(log),
+                                     converter_exit=converted, seconds=round(seconds), log=str(log),
                                      healthy_after=healthy(ctl, members[backend]))
                 top = runs[backend]["top"]
                 print(f"{package} {backend}: exit {code}, {seconds:.0f} s, top {top}", flush=True)
