@@ -912,7 +912,8 @@ async fn a_restore_rejects_unordered_rows() {
     assert!(error.to_string().contains("unordered"), "{error:#}");
 }
 
-/// A restore into a shared state that an ordinary start created fails.
+/// A restore into a shared state that an ordinary start created fails. The state has rows and no
+/// bootstrap claim.
 #[tokio::test]
 async fn a_restore_into_an_ordinary_state_fails() {
     let dir = tempfile::tempdir().unwrap();
@@ -934,11 +935,56 @@ async fn a_restore_into_an_ordinary_state_fails() {
     );
 }
 
-/// A store whose reads fail for each path that contains one of `failing`.
+/// Member 2 reads no bootstrap claim. Member 1 then claims the restore and makes rows durable
+/// before member 2 reads anything else. Member 2 does not take the rows for an unknown write: it
+/// waits, and it returns after a restart of member 1 publishes the restore.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_between_the_reads_of_a_member_is_no_unknown_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot");
+    fixture(&path, 20).await;
+    let store = store();
+    let (reached, resume) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let paused = Arc::new(FailingReads {
+        inner: store.clone(),
+        failing: Default::default(),
+        pause: std::sync::Mutex::new(Some((
+            BOOTSTRAP_OP.to_owned(),
+            reached.clone(),
+            resume.clone(),
+        ))),
+    });
+    let second = by(&path, 2, Hooks::default());
+    let waiting = member(paused).spawn(&second);
+    reached.notified().await;
+    let first = by(&path, 1, stopping(Stop::AfterFlush(1)));
+    member(store.clone()).restore(&first).await.unwrap_err();
+    let db = member(store.clone()).source.open_writer().await.unwrap();
+    assert!(db.get(PROGRESS).await.unwrap().is_some());
+    db.close().await.unwrap();
+    resume.notify_one();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!waiting.is_finished(), "{:?}", waiting.await);
+    let restart = by(&path, 1, Hooks::default());
+    member(store.clone()).restore(&restart).await.unwrap();
+    waiting.await.unwrap().unwrap();
+    assert!(second.hooks.started_after.lock().unwrap().is_none());
+    assert_eq!(contents(store).await, single_by(&path).await);
+}
+
+/// A pause after one read: the path part, then (reached, resume).
+type Pause = (String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
+/// A store whose reads fail for each path that contains one of `failing`. The first read of a
+/// path that contains the part of `pause` completes, and then waits for `resume`.
 #[derive(Debug)]
 struct FailingReads {
     inner: Arc<dyn ObjectStore>,
     failing: std::sync::Mutex<Vec<String>>,
+    pause: std::sync::Mutex<Option<Pause>>,
 }
 
 impl std::fmt::Display for FailingReads {
@@ -978,7 +1024,19 @@ impl ObjectStore for FailingReads {
                 source: std::io::Error::other("an injected read failure").into(),
             });
         }
-        self.inner.get_opts(path, options).await
+        let result = self.inner.get_opts(path, options).await;
+        let pause = {
+            let mut pause = self.pause.lock().unwrap();
+            match &*pause {
+                Some((part, _, _)) if path.as_ref().contains(part.as_str()) => pause.take(),
+                _ => None,
+            }
+        };
+        if let Some((_, reached, resume)) = pause {
+            reached.notify_one();
+            resume.notified().await;
+        }
+        result
     }
 
     fn delete_stream(
@@ -1051,6 +1109,7 @@ async fn a_bootstrapped_cluster_needs_no_restore_object() {
         let faulty: Arc<dyn ObjectStore> = Arc::new(FailingReads {
             inner: store.clone(),
             failing: std::sync::Mutex::new(vec![failing.clone()]),
+            pause: Default::default(),
         });
         // The injected failure reaches the restore objects. An open of the restore checkpoint
         // retries the failed read and does not return.
@@ -1255,6 +1314,7 @@ async fn a_failed_open_after_the_publication_starts() {
     let faulty = Arc::new(FailingReads {
         inner: store.clone(),
         failing: Default::default(),
+        pause: Default::default(),
     });
     let (reached, resume) = (
         Arc::new(tokio::sync::Notify::new()),

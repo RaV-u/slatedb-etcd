@@ -439,8 +439,11 @@ async fn observe(
     if let Some(digest) = marker(source).await? {
         return Ok(Facts::marked(digest));
     }
-    let claim = bootstrap_op(source).await?;
+    // Read the manifest first. The claim and the input exist before any writer opens, and no step
+    // deletes them. A manifest without a later claim or input then shows an unknown write, not a
+    // claim of another member between the reads.
     let stored = admin.read_manifest(None).await?.is_some();
+    let claim = bootstrap_op(source).await?;
     let input: Option<Input> = get_json(source, INPUT).await?;
     let mut checkpoint = None;
     if let Some(input) = &input {
