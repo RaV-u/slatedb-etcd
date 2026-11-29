@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from upstream_source import INVENTORY, ROOT, checked_source
+from upstream_source import INVENTORY, ROOT, checked_source, test_counts, upstream_tests
 
 
 def load(name, path):
@@ -127,8 +127,12 @@ class SourceCoverage(unittest.TestCase):
                                         text=True).splitlines()
         actual = {(f, name) for f in files for name in re.findall(
             r"^func ((?:Test|Fuzz|Benchmark|Example)\w*)\s*\(", (source / f).read_text(), re.M)}
-        inventory = json.loads(INVENTORY.read_text())["tests"]
-        self.assertEqual(actual, {(row["file"], row["name"]) for row in inventory})
+        tests = upstream_tests(source)
+        self.assertEqual(actual, {(row["file"], row["name"]) for row in tests})
+        # The inventory keeps the counts of the pinned checkout. A changed pin must update them.
+        inventory = json.loads(INVENTORY.read_text())
+        self.assertEqual(test_counts(tests),
+                         {key: inventory[key] for key in ("functions", "families", "dispositions")})
         cli = build_commands(source)
         self.assertEqual(cli, {case.command.split(" --")[0].split()[0]
                                if case.name != "mvcc-put" else "mvcc put"
