@@ -66,7 +66,8 @@ Full verification adds the upstream suites, process faults, recovery, fuzzing, a
 Add the `ci:full` label to run full verification on any pull request.
 The Verify workflow also runs the full suite on each push to main and daily at 02:37 UTC.
 Use the Verify workflow dispatch to run it on a branch. Select `extended` for more fault seeds.
-The separate weekly Full etcd suites workflow runs the larger upstream matrix on Sundays.
+The separate Full etcd suites workflow runs the larger upstream matrix on request.
+It measures the gap to etcd. The service still fails etcd-only cases, such as v2 and WAL checks.
 
 ## Repeat a saved history
 

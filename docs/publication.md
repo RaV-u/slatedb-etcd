@@ -71,8 +71,8 @@ The old repository was renamed to `slatedb-etcd-private-archive` and remains pri
 It retains the old PR refs, cached commits, and Actions records for private reference.
 Do not change the archive's visibility.
 
-A separate private repository now uses the `slatedb-etcd` name.
-Only the cleaned `main` history was pushed to that repository.
+A separate repository uses the `slatedb-etcd` name. It was private during the review and is now
+public. Only the cleaned `main` history was pushed to it.
 No old PR refs, tags, audit refs, logs, or release assets were imported.
 Historical commit subjects retain PR numbers from the private archive.
 Those numbers do not identify PRs in the new repository.
@@ -91,20 +91,17 @@ See GitHub's [sensitive data removal guide][removal] for the limits of a branch 
 A history rewrite cannot remove copies held by other users.
 The private archive and local recovery copies still contain the original metadata.
 
-## Scope and remaining owner actions
+## Scope
 
 Ignored local databases, raw traces, and private recovery backups are not publication inputs.
 Use a clean clone or `git archive`; do not upload the whole working directory.
 The private recovery archive contains the original history and must stay private.
 
-Before changing visibility:
+The repository is public. Keep these settings:
 
-- Check the intended branch, tags, fetched PR refs, and current CI result.
-- Keep the old archive private and confirm that the new repository has only clean refs.
-- Accept the deliberate public owner email in every sign-off.
+- Keep the old archive private.
 - Keep the Apache license and upstream notices.
-- Enable available secret scanning, push protection, and private vulnerability reporting.
-- Review collaborators, branch protection, Actions permissions, and stored Actions secrets.
+- Keep secret scanning, push protection, and private vulnerability reporting on.
+- Protect `main`: no force pushes or deletion, and the Verify checks must pass before a merge.
 
-Changing repository visibility is a separate owner action.
 This review covers the listed inputs. It cannot prove that all sensitive data is absent everywhere.

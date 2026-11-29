@@ -3,6 +3,49 @@
 Open a GitHub issue for a proposed change or a reproducible bug.
 Use [private reporting](SECURITY.md) for security details.
 Keep changes focused and state which compatibility behavior they add or change.
+Ask questions in [Discussions](https://github.com/slatedb/slatedb-etcd/discussions).
+
+## Your first pull request
+
+1. Pick an issue labelled `good first issue` or `help wanted`. Comment on it to take it.
+   The [roadmap](ROADMAP.md) lists larger work.
+2. Install the [prerequisites](docs/getting-started.md#prerequisites), fork the repository, and
+   create a topic branch.
+3. Make the change and add a test for it. Run these three checks:
+
+   ```sh
+   scripts/cargo.sh fmt --check
+   scripts/cargo.sh clippy --locked --all-targets -- -D warnings
+   scripts/cargo.sh test --locked --lib
+   ```
+
+   The integration tests need an object store. The fixture starts RustFS for one command:
+
+   ```sh
+   python3 scripts/rustfs_fixture.py -- \
+     scripts/cargo.sh test --locked --test shared_state one_voter_serves_the_workload
+   ```
+
+4. Commit with `git commit --signoff`, push, and open a pull request with the template.
+
+## Find the test for a change
+
+- **MVCC, Lease, Watch, Auth, or codec logic in `src/`:** `#[cfg(test)]` modules in the same
+  file. Run `scripts/cargo.sh test --locked --lib <name>`.
+- **Raft, log, apply, or read scheduling in `src/node/`:** unit tests and the simulation in
+  `src/node/dst.rs`. Run `python3 scripts/check-dst.py --seeds 1,2,42`.
+- **Shared state, checkpoints, or S3 in `src/state/` and `src/object/`:** `tests/shared_state.rs`
+  and `tests/recovery.rs`. Run them with the RustFS fixture command above.
+- **etcd behavior that a client sees:** Go tests in `tests/compat/`.
+  Run `python3 scripts/check-compat.py --run '^TestName$'`.
+- **Kubernetes or CoreDNS behavior:** `tests/downstream/`.
+  Run `python3 scripts/check-compat.py --suite downstream`.
+
+Go process tests need a release build: `scripts/cargo.sh build --locked --release`.
+[docs/modules.md](docs/modules.md) maps each module to its responsibility.
+
+CI runs the full set of checks below on each pull request. You do not need to run all of them
+before your first pull request. A maintainer helps when a check fails.
 
 ## Repository layout
 
@@ -23,7 +66,7 @@ Keep changes focused and state which compatibility behavior they add or change.
 The [quick start](docs/getting-started.md) lists build prerequisites.
 The [test guide](tests/README.md) documents extended and targeted checks.
 
-## Change and verify
+## Full checks
 
 Use a topic branch. Keep secrets, generated keys, databases, and raw traces out of commits.
 Put local test outputs under `tmp/`; promote only reviewed summaries into `results/`.
