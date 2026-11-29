@@ -52,46 +52,30 @@ impl Base {
     }
 
     /// Open checkpoint `id` of the database at `root`. The reader writes nothing and does not
-    /// poll, and it shares the member's block cache. A read ends after the retries of the
-    /// member's database, so apply and client reads see a storage error instead of a hang.
+    /// poll. A read ends after the retries of the member's database, so apply and client reads
+    /// see a storage error instead of a hang. The default retries forever while a member pins
+    /// the checkpoint.
+    ///
+    /// A base shares the member's block `cache`. A backup opens its checkpoint for one
+    /// sequential scan without a cache.
     pub(crate) async fn open(
         store: Arc<dyn slatedb::object_store::ObjectStore>,
         root: &str,
         id: uuid::Uuid,
-        cache: Arc<dyn slatedb::db_cache::DbCache>,
+        cache: Option<Arc<dyn slatedb::db_cache::DbCache>>,
     ) -> anyhow::Result<Self> {
-        let reader = DbReader::builder(root.to_owned(), store)
+        let builder = DbReader::builder(root.to_owned(), store)
             .with_reader_mode(DbReaderMode::Checkpoint(id))
             .with_options(DbReaderOptions {
                 skip_wal_replay: true,
                 object_store_max_retries: super::slatedb_settings().object_store_max_retries,
                 ..Default::default()
-            })
-            .with_db_cache(cache, 0)
-            .build()
-            .await?;
-        Self::of(reader, id).await
-    }
-
-    /// Open checkpoint `id` for one sequential scan, as a backup does. The reader keeps no
-    /// cache, and it ends a read after the retries of the member's database. The default
-    /// retries forever while a member pins the checkpoint.
-    pub(crate) async fn open_for_scan(
-        store: Arc<dyn slatedb::object_store::ObjectStore>,
-        root: &str,
-        id: uuid::Uuid,
-    ) -> anyhow::Result<Self> {
-        let reader = DbReader::builder(root.to_owned(), store)
-            .with_reader_mode(DbReaderMode::Checkpoint(id))
-            .with_options(DbReaderOptions {
-                skip_wal_replay: true,
-                object_store_max_retries: super::slatedb_settings().object_store_max_retries,
-                ..Default::default()
-            })
-            .with_db_cache_disabled()
-            .build()
-            .await?;
-        Self::of(reader, id).await
+            });
+        let builder = match cache {
+            Some(cache) => builder.with_db_cache(cache, 0),
+            None => builder.with_db_cache_disabled(),
+        };
+        Self::of(builder.build().await?, id).await
     }
 
     async fn of(reader: DbReader, id: uuid::Uuid) -> anyhow::Result<Self> {
@@ -206,7 +190,7 @@ impl SharedView {
     /// equal key. Each segment then searches only up to the best key so far. Only the open
     /// segment holds versions above `seq`, and it comes last. So it skips only the hidden keys
     /// below the next row, and a scan visits each hidden key once.
-    fn next_overlay(&self, lower: Bound<&[u8]>, end: &End<'_>) -> Option<(Bytes, Option<Bytes>)> {
+    fn next_overlay(&self, lower: Bound<&[u8]>, end: &End) -> Option<(Bytes, Option<Bytes>)> {
         let mut best: Option<(Bytes, Option<Bytes>)> = None;
         for segment in self.segments.iter() {
             let limit = best.as_ref().map(|(key, _)| key.as_ref());
@@ -223,7 +207,7 @@ impl SharedView {
         &self,
         start: &[u8],
         upper: Bound<&[u8]>,
-        end: &End<'_>,
+        end: &End,
     ) -> Option<(Bytes, Option<Bytes>)> {
         let mut best: Option<(Bytes, Option<Bytes>)> = None;
         for segment in self.segments.iter() {
@@ -236,35 +220,11 @@ impl SharedView {
     }
 }
 
-/// The upper end of a scan that the scan owns.
-enum Limit {
-    Before(Vec<u8>),
-    Prefix(Vec<u8>),
-}
-
-impl Limit {
-    fn end(&self) -> End<'_> {
-        match self {
-            Self::Before(end) => End::Before(end),
-            Self::Prefix(prefix) => End::Prefix(prefix),
-        }
-    }
-
-    /// The exclusive upper bound of a descending scan. A prefix scan walks down from the end of
-    /// the keys and skips the keys past the prefix.
-    fn upper(&self) -> Bound<&[u8]> {
-        match self {
-            Self::Before(end) => Bound::Excluded(end),
-            Self::Prefix(_) => Bound::Unbounded,
-        }
-    }
-}
-
 /// Merge a base scan with the overlay rows of a view. An overlay delete hides the base row.
 pub(crate) struct SharedScan<'a> {
     view: &'a SharedView,
     start: Vec<u8>,
-    limit: Limit,
+    end: End,
     base: Option<DbIterator>,
     base_row: Option<Row>,
     /// Rows come in descending key order.
@@ -298,19 +258,18 @@ impl StateScan for SharedScan<'_> {
                 }
             }
             if self.overlay_row.is_none() && !self.overlay_done {
-                let end = self.limit.end();
                 self.overlay_row = if self.descending {
                     let upper = match &self.after {
                         Some(key) => Bound::Excluded(key.as_ref()),
-                        None => self.limit.upper(),
+                        None => self.end.upper(),
                     };
-                    self.view.prev_overlay(&self.start, upper, &end)
+                    self.view.prev_overlay(&self.start, upper, &self.end)
                 } else {
                     let lower = match &self.after {
                         Some(key) => Bound::Excluded(key.as_ref()),
                         None => Bound::Included(self.start.as_slice()),
                     };
-                    self.view.next_overlay(lower, &end)
+                    self.view.next_overlay(lower, &self.end)
                 };
                 self.overlay_done = self.overlay_row.is_none();
             }
@@ -420,7 +379,7 @@ impl StateRead for SharedView {
         Ok(SharedScan {
             view: self,
             start: range.start,
-            limit: Limit::Before(range.end),
+            end: End::Before(range.end),
             base,
             base_row: None,
             descending: matches!(options.order, slatedb::IterationOrder::Descending),
@@ -450,7 +409,7 @@ impl StateRead for SharedView {
         Ok(SharedScan {
             view: self,
             start: prefix.to_vec(),
-            limit: Limit::Prefix(prefix.to_vec()),
+            end: End::Prefix(prefix.to_vec()),
             base,
             base_row: None,
             descending: matches!(options.order, slatedb::IterationOrder::Descending),
@@ -711,7 +670,7 @@ mod tests {
             .unwrap()
             .id;
         let cache = crate::state::StateCache::default().build();
-        let base = Base::open(store, "state", id, cache).await.unwrap();
+        let base = Base::open(store, "state", id, Some(cache)).await.unwrap();
         assert_eq!(base.applied, 3);
         (db, Arc::new(base))
     }
@@ -1013,7 +972,9 @@ mod tests {
             .id;
         let open = || async {
             let cache = crate::state::StateCache::default().build();
-            Base::open(store.clone(), "state", id, cache).await.unwrap()
+            Base::open(store.clone(), "state", id, Some(cache))
+                .await
+                .unwrap()
         };
         let (warm, cold) = (open().await, open().await);
         assert_eq!(warm.ssts().len(), 1);

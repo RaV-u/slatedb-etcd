@@ -6,6 +6,8 @@ use super::*;
 use crate::maintenance::HASH;
 use crate::proto::etcdserverpb::request_op::Request as Op;
 use crate::proto::etcdserverpb::*;
+use crate::random::Random;
+use crate::state::shared::tests::{delete, put};
 use prost::Message;
 
 /// The former apply path. It removes all obsolete rows in one batch.
@@ -116,26 +118,6 @@ async fn count(state: &StateMachine, prefix: &[u8]) -> usize {
     count
 }
 
-fn put(key: &str, value: &str) -> RequestOp {
-    RequestOp {
-        request: Some(Op::RequestPut(PutRequest {
-            key: key.as_bytes().to_vec(),
-            value: value.as_bytes().to_vec(),
-            ..Default::default()
-        })),
-    }
-}
-
-fn delete(key: &str, end: &str) -> RequestOp {
-    RequestOp {
-        request: Some(Op::RequestDeleteRange(DeleteRangeRequest {
-            key: key.as_bytes().to_vec(),
-            range_end: end.as_bytes().to_vec(),
-            ..Default::default()
-        })),
-    }
-}
-
 fn range(revision: i64) -> RequestOp {
     RequestOp {
         request: Some(Op::RequestRange(RangeRequest {
@@ -144,18 +126,6 @@ fn range(revision: i64) -> RequestOp {
             revision,
             ..Default::default()
         })),
-    }
-}
-
-struct Random(u64);
-
-impl Random {
-    fn next(&mut self, bound: u64) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        (self.0 >> 33) % bound
     }
 }
 

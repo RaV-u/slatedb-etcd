@@ -155,7 +155,7 @@ async fn ranges_match_the_collected_model() {
                 continue;
             }
             // A point read decodes the stored row directly.
-            let view = state.read_view().unwrap();
+            let view = state.read_view();
             let current = read_range(
                 &view,
                 &RangeRequest {
@@ -170,7 +170,7 @@ async fn ranges_match_the_collected_model() {
                 .or_default()
                 .push((state.revision, current.kvs.into_iter().next()));
         }
-        let view = state.read_view().unwrap();
+        let view = state.read_view();
         for _ in 0..600 {
             let a = key(random(20));
             let (start, end) = match random(5) {
@@ -296,7 +296,7 @@ async fn complete_pages_stop_before_the_next_row() {
         };
         state.apply_etcd(index, &put).await.unwrap().result.unwrap();
     }
-    let view = state.read_view().unwrap();
+    let view = state.read_view();
     // A page of one row needs two rows: the second sets `more`. The third read fails.
     let db = FailAfter {
         state: view.read_state(),
@@ -348,7 +348,7 @@ async fn keys_only_scans_keep_the_lease() {
     };
     state.apply_etcd(2, &put).await.unwrap().result.unwrap();
     let revision = state.revision;
-    let view = state.read_view().unwrap();
+    let view = state.read_view();
     // A current scan, then an unlimited historical scan that reads history rows, not the journal.
     for revision in [0, revision] {
         let reply = read_range(

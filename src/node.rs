@@ -121,7 +121,7 @@ pub enum Event {
         checkpoints: std::collections::HashSet<uuid::Uuid>,
         /// A manual checkpoint on the member asks for a publication through this index.
         publish: Option<u64>,
-        /// The process of a member that installs a base above its checkpoint row.
+        /// The process of the member.
         coverage: Option<u64>,
         /// The health of the member's writer.
         writer: Option<shared::WriterReport>,
@@ -131,11 +131,6 @@ pub enum Event {
     PeerProcess {
         member: u64,
         process: Option<u64>,
-    },
-    /// `member` refused a snapshot above its row that named process `target`.
-    SnapshotRefused {
-        member: u64,
-        target: u64,
     },
     /// Shared mode: the reply of `member` to the write probe `nonce` of this leader, or the
     /// error of the request.
@@ -489,7 +484,7 @@ impl Node {
                 &options.transport,
             ),
         };
-        let applied = AppliedState::new(&state)?;
+        let applied = AppliedState::new(&state);
         let metrics = std::sync::Arc::new(crate::metrics::Member::new(
             storage.wal_metrics.clone(),
             state.admin.clone(),
@@ -1118,9 +1113,6 @@ impl Node {
                     self.writer.forget_proof(member);
                 }
             }
-            Event::SnapshotRefused { member, target } => {
-                self.raw.store().note_refused(member, target);
-            }
             Event::WriteProbed {
                 member,
                 nonce,
@@ -1356,7 +1348,7 @@ impl Node {
             if message.get_msg_type() == MessageType::MsgSnapshot
                 && crate::state::transfer::above_row(message.get_snapshot())
             {
-                let process = self.raw.store().capable_process(message.to).unwrap_or(0);
+                let process = self.raw.store().process(message.to).unwrap_or(0);
                 message.context = process.to_le_bytes().to_vec();
             }
             if self.raw.raft.state == StateRole::Leader {

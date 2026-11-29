@@ -53,12 +53,12 @@ impl std::ops::Deref for AppliedState {
 }
 
 impl AppliedState {
-    pub fn new(state: &StateMachine) -> Result<Self> {
-        Ok(Self {
+    pub fn new(state: &StateMachine) -> Self {
+        Self {
             applied: state.applied,
             durable_applied: state.durable_applied,
             members: state.members.clone(),
-            read: state.read_view()?,
+            read: state.read_view(),
             write_batches: state.write_batches,
             usage: state.logical_usage(),
             watch: None,
@@ -72,7 +72,7 @@ impl AppliedState {
             members_row: state.members_row.clone(),
             members_mismatch: state.members_mismatch,
             members_checked: state.members_checked,
-        })
+        }
     }
 }
 
@@ -268,7 +268,7 @@ pub struct Rebound {
 pub struct Built {
     pub(crate) index: u64,
     pub(crate) conf: raft::eraftpb::ConfState,
-    pub(crate) result: Result<Option<PreparedCheckpoint>>,
+    pub(crate) result: Result<PreparedCheckpoint>,
 }
 
 pub(super) struct Completion {
@@ -505,7 +505,7 @@ impl Executor {
             },
             Job::Checkpoint { delay, dir } => {
                 // The node decides if the error stops it. See `Node::checkpoint_built`.
-                let (index, conf, job) = match self.state.checkpoint_parts().await {
+                let (index, conf, data) = match self.state.checkpoint_parts().await {
                     Ok(parts) => parts,
                     Err(error) => {
                         let built = Built {
@@ -521,11 +521,8 @@ impl Executor {
                         tokio::time::sleep(delay).await;
                     }
                     let result = async {
-                        let Some(data) = job.await? else {
-                            return Ok(None);
-                        };
                         tokio::task::spawn_blocking(move || {
-                            PreparedCheckpoint::write(&dir, data.into()).map(Some)
+                            PreparedCheckpoint::write(&dir, data.into())
                         })
                         .await?
                     }
@@ -565,7 +562,7 @@ impl Executor {
         }
         let state = match copy {
             Some(previous_revision) => {
-                let mut state = AppliedState::new(&self.state)?;
+                let mut state = AppliedState::new(&self.state);
                 state.watch = self
                     .state
                     .take_watch_batch(previous_revision)
@@ -1445,35 +1442,17 @@ mod tests {
         }
     }
 
-    /// A small deterministic generator, so a failing seed reproduces exactly.
-    struct Rng(u64);
-
-    impl Rng {
-        fn next(&mut self) -> u64 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            self.0
-        }
-
-        fn below(&mut self, n: u64) -> u64 {
-            self.next() % n
-        }
-
-        fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
-            &items[self.below(items.len() as u64) as usize]
-        }
-    }
+    use crate::random::Random as Rng;
 
     const KEYS: [&[u8]; 4] = [b"a", b"b", b"c", b"d"];
 
     fn random_value(rng: &mut Rng) -> Vec<u8> {
-        let len = rng.below(4) as usize * 40;
-        vec![b'a' + rng.below(3) as u8; len]
+        let len = rng.next(4) as usize * 40;
+        vec![b'a' + rng.next(3) as u8; len]
     }
 
     fn random_end(rng: &mut Rng, key: &[u8]) -> Vec<u8> {
-        match rng.below(3) {
+        match rng.next(3) {
             0 => vec![0],
             1 => [key, &[0]].concat(),
             _ => rng.pick(&KEYS).to_vec(),
@@ -1483,52 +1462,52 @@ mod tests {
     fn random_op(rng: &mut Rng, depth: u32) -> RequestOp {
         let key = rng.pick(&KEYS).to_vec();
         let kinds = if depth < 2 { 12 } else { 7 };
-        let request = match rng.below(kinds) {
+        let request = match rng.next(kinds) {
             0..=2 => Op::RequestPut(PutRequest {
                 key,
                 value: random_value(rng),
                 lease: *rng.pick(&[0, 0, 0, 0, 5, 6, 99]),
-                prev_kv: rng.below(2) == 0,
-                ignore_value: rng.below(8) == 0,
-                ignore_lease: rng.below(8) == 0,
+                prev_kv: rng.next(2) == 0,
+                ignore_value: rng.next(8) == 0,
+                ignore_lease: rng.next(8) == 0,
             }),
             3 => Op::RequestDeleteRange(DeleteRangeRequest {
-                range_end: if rng.below(4) == 0 {
+                range_end: if rng.next(4) == 0 {
                     random_end(rng, &key)
                 } else {
                     vec![]
                 },
                 key,
-                prev_kv: rng.below(2) == 0,
+                prev_kv: rng.next(2) == 0,
             }),
             4..=6 => Op::RequestRange(RangeRequest {
-                range_end: if rng.below(4) == 0 {
+                range_end: if rng.next(4) == 0 {
                     random_end(rng, &key)
                 } else {
                     vec![]
                 },
                 key,
-                revision: if rng.below(6) == 0 {
-                    rng.below(40) as i64
+                revision: if rng.next(6) == 0 {
+                    rng.next(40) as i64
                 } else {
                     0
                 },
-                count_only: rng.below(8) == 0,
-                keys_only: rng.below(8) == 0,
+                count_only: rng.next(8) == 0,
+                keys_only: rng.next(8) == 0,
                 ..Default::default()
             }),
             10 | 11 => random_put_txn(rng),
             _ => {
                 use compare::TargetUnion as T;
-                let compares = (0..rng.below(3))
+                let compares = (0..rng.next(3))
                     .map(|_| {
-                        let target = rng.below(5) as i32;
-                        let number = rng.below(12) as i64;
+                        let target = rng.next(5) as i32;
+                        let number = rng.next(12) as i64;
                         let key = rng.pick(&KEYS).to_vec();
                         Compare {
-                            result: rng.below(4) as i32,
+                            result: rng.next(4) as i32,
                             target,
-                            range_end: if rng.below(6) == 0 {
+                            range_end: if rng.next(6) == 0 {
                                 random_end(rng, &key)
                             } else {
                                 vec![]
@@ -1545,7 +1524,7 @@ mod tests {
                     })
                     .collect();
                 let branch = |rng: &mut Rng| {
-                    (0..rng.below(3))
+                    (0..rng.next(3))
                         .map(|_| random_op(rng, depth + 1))
                         .collect::<Vec<_>>()
                 };
@@ -1570,29 +1549,29 @@ mod tests {
         let branch = |rng: &mut Rng| {
             let mut keys = PUT_KEYS.to_vec();
             let mut ops = vec![];
-            for _ in 0..rng.below(9) {
-                let key = keys.remove(rng.below(keys.len() as u64) as usize);
+            for _ in 0..rng.next(9) {
+                let key = keys.remove(rng.next(keys.len() as u64) as usize);
                 ops.push(RequestOp {
                     request: Some(Op::RequestPut(PutRequest {
                         key: key.to_vec(),
                         value: random_value(rng),
-                        prev_kv: rng.below(2) == 0,
+                        prev_kv: rng.next(2) == 0,
                         ..Default::default()
                     })),
                 });
             }
             // A repeated key fails validation.
-            if !ops.is_empty() && rng.below(10) == 0 {
+            if !ops.is_empty() && rng.next(10) == 0 {
                 ops.push(ops[0].clone());
             }
             ops
         };
-        let compare = (0..rng.below(3))
+        let compare = (0..rng.next(3))
             .map(|_| {
-                let target = rng.below(5) as i32;
-                let number = rng.below(12) as i64;
+                let target = rng.next(5) as i32;
+                let number = rng.next(12) as i64;
                 Compare {
-                    result: rng.below(4) as i32,
+                    result: rng.next(4) as i32,
                     target,
                     key: rng.pick(&PUT_KEYS).to_vec(),
                     target_union: Some(match target {
@@ -1756,11 +1735,11 @@ mod tests {
                 }));
             }
             for i in 0..160 {
-                let command = match rng.below(40) {
+                let command = match rng.next(40) {
                     0 => None,
                     1 => Some(RaftCommand::Lease {
                         id: format!("lease{i}"),
-                        lease: match rng.below(2) {
+                        lease: match rng.next(2) {
                             0 => LeaseCommand::Revoke {
                                 id: *rng.pick(&[5, 6]),
                             },
@@ -1775,7 +1754,7 @@ mod tests {
                         let etcd = RaftCommand::Etcd {
                             id: format!("r{i}"),
                             etcd: random_op(&mut rng, 0),
-                            origin: 1 + rng.below(3),
+                            origin: 1 + rng.next(3),
                         };
                         Some(if secured {
                             etcd.secure(Some(crate::auth::Credentials {
@@ -1821,7 +1800,7 @@ mod tests {
             let mut grouped_events = vec![];
             let mut entries = entries.into_iter().peekable();
             while entries.peek().is_some() {
-                let size = 1 + rng.below(40) as usize;
+                let size = 1 + rng.next(40) as usize;
                 let job: Vec<_> = entries.by_ref().take(size).collect();
                 let previous = grouped.revision;
                 let replies = apply_entries(&mut grouped, job, header).await.unwrap();

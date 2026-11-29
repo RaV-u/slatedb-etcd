@@ -1,6 +1,6 @@
 //! The write proof of a learner before its promotion.
 
-use super::super::tests::{eventually, status};
+use super::super::tests::{channel, eventually, shared_config, status};
 use super::*;
 use crate::cluster::Command as C;
 use crate::object::faults::{
@@ -10,7 +10,7 @@ use crate::object::faults::{
 use crate::proto::etcdserverpb::{
     cluster_client::ClusterClient, MemberAddRequest, MemberListRequest, MemberPromoteRequest,
 };
-use crate::server::{Server, ServerConfig};
+use crate::server::Server;
 use futures::TryStreamExt;
 use slatedb::object_store::memory::InMemory;
 use slatedb::object_store::ObjectStore;
@@ -480,24 +480,6 @@ async fn a_removed_member_loses_its_record() {
     assert_eq!(shown(&node), json!([]));
 }
 
-async fn channel(server: &Server) -> tonic::transport::Channel {
-    tonic::transport::Endpoint::from_shared(server.client_url())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap()
-}
-
-fn shared_config(dir: &std::path::Path, faults: &Arc<FaultStore>) -> ServerConfig {
-    let mut config = ServerConfig::single_node(
-        dir,
-        crate::object::Config::Test(faults.clone(), "root".into()),
-    );
-    config.view_max_age = Duration::from_millis(100);
-    config.strict_reconfiguration = false;
-    config
-}
-
 /// One shared voter and a learner. The learner's store runs in fault mode `mode`.
 struct Learner {
     voter: Server,
@@ -515,6 +497,7 @@ impl Learner {
         let mut peers = BTreeMap::from([(1, crate::server::test_port())]);
         let faults = Arc::new(FaultStore::new(store.clone()));
         let mut config = shared_config(&dir.path().join("1"), &faults);
+        config.strict_reconfiguration = false;
         config.listen = peers[&1].parse().unwrap();
         config.peers = peers.clone();
         config.client_peers = peers.clone();
@@ -539,6 +522,7 @@ impl Learner {
         let faults = Arc::new(FaultStore::new(store.clone()));
         faults.set(mode);
         let mut config = shared_config(&dir.path().join("learner"), &faults);
+        config.strict_reconfiguration = false;
         config.id = id;
         config.listen = peers[&id].parse().unwrap();
         config.peers = peers.clone();

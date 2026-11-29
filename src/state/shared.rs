@@ -181,7 +181,13 @@ impl Source {
             "an injected open failure"
         );
         let opening = self.reserve_open(id)?;
-        let base = Base::open(self.store.clone(), &self.state(), id, self.cache.clone()).await?;
+        let base = Base::open(
+            self.store.clone(),
+            &self.state(),
+            id,
+            Some(self.cache.clone()),
+        )
+        .await?;
         let base = Arc::new(base);
         // The reservation ends only after the base is pinned.
         self.pins
@@ -512,14 +518,14 @@ pub(crate) fn retired(
 /// reported. Other checkpoints are not ours.
 ///
 /// Deletion writes the manifest without an epoch check, so a deposed writer could delete a
-/// checkpoint that the new leader's members pin. With `epoch`, retention reads the manifest
-/// before each deletion and stops when another writer holds a newer epoch.
+/// checkpoint that the new leader's members pin. Retention thus reads the manifest before each
+/// deletion and stops when another writer than the one at `epoch` holds it.
 pub(crate) async fn retain(
     admin: &slatedb::admin::Admin,
     source: &Source,
     reported: &HashSet<uuid::Uuid>,
     keep: usize,
-    epoch: Option<u64>,
+    epoch: u64,
 ) -> Result<()> {
     let views: Vec<_> = view_checkpoints(admin)
         .await?
@@ -530,18 +536,16 @@ pub(crate) async fn retain(
     let retiring = source.begin_retire(&views, reported, keep);
     let mut result = Ok(());
     for id in &retiring.ids {
-        if let Some(epoch) = epoch {
-            let current = admin.read_manifest(None).await.map_err(anyhow::Error::from);
-            match current.map(|manifest| manifest.map(|manifest| manifest.writer_epoch())) {
-                Ok(Some(current)) if current == epoch => {}
-                Ok(current) => {
-                    tracing::warn!(?current, epoch, "a newer writer holds the shared state");
-                    break;
-                }
-                Err(error) => {
-                    result = Err(error);
-                    break;
-                }
+        let current = admin.read_manifest(None).await.map_err(anyhow::Error::from);
+        match current.map(|manifest| manifest.map(|manifest| manifest.writer_epoch())) {
+            Ok(Some(current)) if current == epoch => {}
+            Ok(current) => {
+                tracing::warn!(?current, epoch, "a newer writer holds the shared state");
+                break;
+            }
+            Err(error) => {
+                result = Err(error);
+                break;
             }
         }
         if let Err(error) = admin.delete_checkpoint(*id).await {
@@ -551,30 +555,6 @@ pub(crate) async fn retain(
     }
     drop(retiring);
     result
-}
-
-/// Open the newest `view-` checkpoint at or below index `limit` that holds the membership.
-///
-/// A checkpoint that retention deleted after the listing is skipped. The rebase does not use a
-/// base below its base index.
-async fn newest_base_through(
-    admin: &slatedb::admin::Admin,
-    source: &Source,
-    limit: u64,
-) -> Result<Option<Arc<Base>>> {
-    for (seq, checkpoint) in view_checkpoints(admin).await?.into_iter().rev() {
-        // The name holds a lower bound of `F`. The base holds `F` itself.
-        if seq > limit {
-            continue;
-        }
-        let Some(base) = open_present(source, checkpoint.id).await? else {
-            continue;
-        };
-        if base.applied <= limit && base.get(crate::cluster::KEY).await?.is_some() {
-            return Ok(Some(base));
-        }
-    }
-    Ok(None)
 }
 
 /// Open checkpoint `id`, or return `None` when it is gone: retention deleted it, or deletes it

@@ -371,46 +371,25 @@ fn spawn_snapshot(
     let (client, url, identity) = (client.clone(), url.to_owned(), identity.clone());
     let (traffic, events) = (traffic.clone(), events.clone());
     tokio::spawn(async move {
-        let target = <[u8; 8]>::try_from(message.context.as_ref()).map(u64::from_le_bytes);
-        let delivery = post_snapshot(&client, &url, &identity, message, &traffic).await;
-        // The member does not run the process that the snapshot names. That process loses the
-        // capability, but a later process that reported it keeps it.
-        if let (Delivery::Refused, Ok(target)) = (delivery, target) {
-            let _ = events
-                .send(Event::SnapshotRefused {
-                    member: peer,
-                    target,
-                })
-                .await;
-        }
-        report(&events, peer, true, delivery == Delivery::Sent).await;
+        let sent = post_snapshot(&client, &url, &identity, message, &traffic).await;
+        report(&events, peer, true, sent).await;
     });
 }
 
-/// The result of one snapshot request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Delivery {
-    Sent,
-    Failed,
-    /// The receiver has no route for a snapshot above its row, or it runs another process.
-    Refused,
-}
-
-/// Send one snapshot. The node names a receiver process in the context of a view snapshot above
-/// its checkpoint row, and zero when it knows none. Such a snapshot goes to `COVERED_ROUTE`.
-/// Another process answers 409 before Raft sees the snapshot.
+/// Send one snapshot, and return true when the peer took it. The node names a receiver process in
+/// the context of a view snapshot above its checkpoint row, and zero when it knows none. Such a
+/// snapshot goes to `COVERED_ROUTE`. Another process answers 409 before Raft sees the snapshot.
 async fn post_snapshot(
     client: &reqwest::Client,
     url: &str,
     identity: &Identity,
     message: Message,
     traffic: &crate::metrics::PeerTraffic,
-) -> Delivery {
+) -> bool {
     let target = <[u8; 8]>::try_from(message.context.as_ref())
         .ok()
         .map(u64::from_le_bytes);
     let covered = target.is_some();
-    let mut refused = false;
     let result: Result<()> = async {
         let payload = message.encode_to_vec();
         let size = payload.len();
@@ -430,11 +409,6 @@ async fn post_snapshot(
             .body(payload)
             .send()
             .await?;
-        refused = covered
-            && matches!(
-                response.status(),
-                reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::CONFLICT
-            );
         ensure!(
             response.status().is_success(),
             "peer returned {}",
@@ -447,16 +421,10 @@ async fn post_snapshot(
         Ok(())
     }
     .await;
-    match result {
-        Ok(()) => Delivery::Sent,
-        Err(_) => {
-            traffic.failed(1);
-            match refused {
-                true => Delivery::Refused,
-                false => Delivery::Failed,
-            }
-        }
+    if result.is_err() {
+        traffic.failed(1);
     }
+    result.is_ok()
 }
 
 #[cfg(test)]

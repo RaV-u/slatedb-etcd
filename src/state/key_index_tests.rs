@@ -4,16 +4,7 @@ use crate::proto::etcdserverpb::request_op::Request as Op;
 use crate::proto::etcdserverpb::response_op::Response as Resp;
 use crate::proto::etcdserverpb::*;
 use crate::proto::mvccpb::{Event, KeyValue};
-
-fn put(key: &[u8], value: &[u8]) -> RequestOp {
-    RequestOp {
-        request: Some(Op::RequestPut(PutRequest {
-            key: key.to_vec(),
-            value: value.to_vec(),
-            ..Default::default()
-        })),
-    }
-}
+use crate::state::shared::tests::{delete, put};
 
 fn txn(compare: Vec<Compare>, success: Vec<RequestOp>, failure: Vec<RequestOp>) -> RequestOp {
     RequestOp {
@@ -21,16 +12,6 @@ fn txn(compare: Vec<Compare>, success: Vec<RequestOp>, failure: Vec<RequestOp>) 
             compare,
             success,
             failure,
-        })),
-    }
-}
-
-fn delete(key: &[u8], end: &[u8]) -> RequestOp {
-    RequestOp {
-        request: Some(Op::RequestDeleteRange(DeleteRangeRequest {
-            key: key.to_vec(),
-            range_end: end.to_vec(),
-            ..Default::default()
         })),
     }
 }

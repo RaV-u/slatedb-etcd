@@ -721,8 +721,7 @@ impl Publication {
         source: &Source,
         reported: &HashSet<uuid::Uuid>,
     ) -> Result<()> {
-        crate::state::shared::retain(admin, source, reported, KEEP_CHECKPOINTS, Some(self.epoch))
-            .await
+        crate::state::shared::retain(admin, source, reported, KEEP_CHECKPOINTS, self.epoch).await
     }
 }
 
@@ -1143,7 +1142,6 @@ impl Node {
         coverage: Option<u64>,
         health: Option<fault::WriterReport>,
     ) {
-        self.raw.store().note_coverage(member, coverage);
         self.writer
             .note_view_ack(member, checkpoints, publish, coverage, health);
     }
@@ -1281,9 +1279,7 @@ impl Node {
     /// The base comes first, then one position read gives the last batch and the covered
     /// index. A switch between the reads makes the check stricter, not weaker. One announcement
     /// serves the demand at a time. A lost proposal is sent again after `CERTIFY_TICKS`. The
-    /// demand ends when the base index reaches it, so an idle cluster stops announcing. The log
-    /// cache sends a record above its row only to a peer whose current process advertised that
-    /// it installs such a base.
+    /// demand ends when the base index reaches it, so an idle cluster stops announcing.
     pub(in crate::node) fn certify_base(&mut self) -> Result<()> {
         self.note_base();
         if self.raw.raft.state != StateRole::Leader {
@@ -1863,4 +1859,4 @@ mod materialize_tests;
 mod record_tests;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -105,7 +105,7 @@ impl StateMachine {
         // The search reads manifests and opens a checkpoint. It changes nothing, so a storage
         // error keeps its class, and apply can run the rebase again.
         let mark = crate::storage_fault::read_cause;
-        let newest = newest_base_through(&self.admin, &shared.source, limit)
+        let newest = newest_base_between(&self.admin, &shared.source, 0, limit, None)
             .await
             .map_err(mark)?;
         let base = match (newest, current) {

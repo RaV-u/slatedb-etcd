@@ -27,21 +27,31 @@ pub(in crate::state) async fn open_shared(store: Arc<dyn ObjectStore>) -> StateM
         .unwrap()
 }
 
-pub(crate) fn put(key: &str, value: &str) -> RequestOp {
+/// A Put of `value` at `key`.
+pub(crate) fn put<K, V>(key: &K, value: &V) -> RequestOp
+where
+    K: AsRef<[u8]> + ?Sized,
+    V: AsRef<[u8]> + ?Sized,
+{
     RequestOp {
         request: Some(Op::RequestPut(PutRequest {
-            key: key.as_bytes().to_vec(),
-            value: value.as_bytes().to_vec(),
+            key: key.as_ref().to_vec(),
+            value: value.as_ref().to_vec(),
             ..Default::default()
         })),
     }
 }
 
-pub(in crate::state) fn delete(key: &str, end: &str) -> RequestOp {
+/// A DeleteRange of `[key, end)`. An empty `end` deletes `key` only.
+pub(crate) fn delete<K, E>(key: &K, end: &E) -> RequestOp
+where
+    K: AsRef<[u8]> + ?Sized,
+    E: AsRef<[u8]> + ?Sized,
+{
     RequestOp {
         request: Some(Op::RequestDeleteRange(DeleteRangeRequest {
-            key: key.as_bytes().to_vec(),
-            range_end: end.as_bytes().to_vec(),
+            key: key.as_ref().to_vec(),
+            range_end: end.as_ref().to_vec(),
             ..Default::default()
         })),
     }
@@ -225,7 +235,7 @@ async fn no_op_entries_write_no_batch_after_the_membership_seed() {
     assert_eq!(state.applied, 4);
     assert_eq!((state.write_batches, queue.pushed()), (1, 2));
     // The view at the applied index equals the state of the last batch.
-    let view = state.read_view().unwrap();
+    let view = state.read_view();
     assert_eq!(
         view.state().get(APPLIED).await.unwrap().unwrap().as_ref(),
         2_u64.to_be_bytes()
@@ -324,7 +334,7 @@ async fn bases_switch_monotonically_and_release_covered_segments() {
         .apply_etcd(state.applied + 1, &delete("k0", ""))
         .await
         .unwrap();
-    let before = state.read_view().unwrap();
+    let before = state.read_view();
     let expected = rows(&state, b"etcd/").await;
     let bytes = state.shared.overlay.bytes();
 
@@ -346,7 +356,7 @@ async fn bases_switch_monotonically_and_release_covered_segments() {
     assert!(overlay.bytes() < bytes);
     assert_eq!(rows(&state, b"etcd/").await, expected);
     assert_eq!(
-        source::rows(state.read_view().unwrap().state(), b"etcd/").await,
+        source::rows(state.read_view().state(), b"etcd/").await,
         source::rows(before.state(), b"etcd/").await
     );
     // The view taken before the switch still reads its released segments.
@@ -449,18 +459,30 @@ async fn retention_keeps_the_checkpoint_of_a_live_base() {
     // A slow open still uses the second checkpoint. Retention keeps it and all newer ones.
     let pinned = bases.remove(1);
     drop(bases);
-    shared::retain(&state.admin, &source, &Default::default(), 2, None)
-        .await
-        .unwrap();
+    shared::retain(
+        &state.admin,
+        &source,
+        &Default::default(),
+        2,
+        epoch(&state).await,
+    )
+    .await
+    .unwrap();
     assert_eq!(count().await, 4);
     assert_eq!(
         pinned.get(b"meta/applied").await.unwrap().unwrap().as_ref(),
         2_u64.to_be_bytes()
     );
     drop(pinned);
-    shared::retain(&state.admin, &source, &Default::default(), 2, None)
-        .await
-        .unwrap();
+    shared::retain(
+        &state.admin,
+        &source,
+        &Default::default(),
+        2,
+        epoch(&state).await,
+    )
+    .await
+    .unwrap();
     assert_eq!(count().await, 2);
     state.close().await.unwrap();
 }
@@ -588,7 +610,7 @@ async fn a_stopped_retention_releases_its_choice() {
     // The first deletion writes the manifest and waits there, after the choice.
     faults.set(STALL_STATE_PUT);
     let reported = std::collections::HashSet::new();
-    let retention = shared::retain(&state.admin, &source, &reported, 2, None);
+    let retention = shared::retain(&state.admin, &source, &reported, 2, epoch(&state).await);
     let stopped = tokio::time::timeout(Duration::from_millis(500), retention).await;
     assert!(stopped.is_err(), "retention did not wait at its deletion");
     faults.set(0);
@@ -606,17 +628,29 @@ async fn an_open_in_flight_keeps_its_checkpoint() {
     let source = state.shared.source.clone();
     // The open reserved its checkpoint and waits for storage.
     let opening = source.reserve_open(views[0].1).unwrap();
-    shared::retain(&state.admin, &source, &Default::default(), 2, None)
-        .await
-        .unwrap();
+    shared::retain(
+        &state.admin,
+        &source,
+        &Default::default(),
+        2,
+        epoch(&state).await,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         shared::view_checkpoints(&state.admin).await.unwrap().len(),
         5
     );
     drop(opening);
-    shared::retain(&state.admin, &source, &Default::default(), 2, None)
-        .await
-        .unwrap();
+    shared::retain(
+        &state.admin,
+        &source,
+        &Default::default(),
+        2,
+        epoch(&state).await,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         shared::view_checkpoints(&state.admin).await.unwrap().len(),
         2
@@ -646,7 +680,7 @@ async fn an_old_view_fails_reads_with_a_retryable_error() {
             ..Default::default()
         })),
     };
-    let view = state.read_view().unwrap();
+    let view = state.read_view();
     assert!(view.read(&get, None).await.unwrap().result.is_ok());
     // An idle view stays usable. Each read starts its own deadline.
     tokio::time::sleep(Duration::from_millis(80)).await;
@@ -788,7 +822,7 @@ fn assert_expired(result: Result<(), slatedb::Error>, started: std::time::Instan
 #[tokio::test]
 async fn the_deadline_bounds_a_slow_base_read() {
     let (state, faults) = slow_base().await;
-    let view = state.read_view().unwrap();
+    let view = state.read_view();
     // Each SST read takes 1 s, far above the 20 ms pin limit. A loaded host still ends the
     // read well below one SST read.
     faults.set_delay(Duration::from_secs(1));
@@ -812,7 +846,7 @@ async fn the_deadline_bounds_a_slow_base_read() {
 #[tokio::test]
 async fn the_deadline_bounds_a_slow_base_seek() {
     let (state, faults) = slow_base().await;
-    let view = state.read_view().unwrap();
+    let view = state.read_view();
     let held = view.read_state();
     let mut scan = held
         .scan_under(b"etcd/history/", &ScanOptions::default())
@@ -839,12 +873,7 @@ async fn value_at(state: &StateMachine, key: &str, revision: i64) -> Option<Stri
             ..Default::default()
         })),
     };
-    let pinned = state
-        .read_view()
-        .unwrap()
-        .read(&request, None)
-        .await
-        .unwrap();
+    let pinned = state.read_view().read(&request, None).await.unwrap();
     let live = state.read_etcd(&request).await.unwrap();
     assert_eq!(
         serde_json::to_value(&pinned).unwrap(),
@@ -1036,21 +1065,15 @@ async fn a_fenced_writer_deletes_no_checkpoint() {
     assert!(new_epoch > old_epoch);
     let pinned = std::collections::HashSet::from([views[0].1]);
     // The deposed publisher resumes its retention. It deletes nothing.
-    shared::retain(
-        &state.admin,
-        &source,
-        &Default::default(),
-        2,
-        Some(old_epoch),
-    )
-    .await
-    .unwrap();
+    shared::retain(&state.admin, &source, &Default::default(), 2, old_epoch)
+        .await
+        .unwrap();
     assert_eq!(
         shared::view_checkpoints(&state.admin).await.unwrap().len(),
         5
     );
     // The successor keeps the reported pin and deletes the others.
-    shared::retain(&state.admin, &source, &pinned, 2, Some(new_epoch))
+    shared::retain(&state.admin, &source, &pinned, 2, new_epoch)
         .await
         .unwrap();
     let left: Vec<_> = shared::view_checkpoints(&state.admin)
@@ -1614,4 +1637,10 @@ fn s3() -> crate::object::S3 {
         prefix: "tests".into(),
         allow_http: true,
     }
+}
+
+/// The writer epoch in the manifest of `state`.
+async fn epoch(state: &StateMachine) -> u64 {
+    let manifest = state.admin.read_manifest(None).await.unwrap();
+    manifest.unwrap().writer_epoch()
 }

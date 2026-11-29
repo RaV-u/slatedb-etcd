@@ -558,16 +558,11 @@ rebase again after the backoff.
   change. A follower can get a snapshot at its own record index. It then stores nothing,
   because its log ends there.
 - **Coverage:** a record above its checkpoint row holds the row after its encoded fields. Each
-  member sends a random ID of its process with its peer frames and its `ViewAck`, and the report
-  also advertises the coverage capability. The capability holds only for the process that
-  advertised it. A member that did not report yet has no capability.
-  - The leader certifies above a row without a check of the other members. It sends a record
-    above its row only to a peer whose current process has the capability (`Cache::snapshot`).
-    Another peer waits until it reports the capability.
-  - A snapshot above its row goes to its own route, `/raft/covered`, with the process that
-    advertised the capability. Another process answers 409 before Raft sees the snapshot. The
-    answer ends the capability of the process that the snapshot named. A late answer for an
-    earlier process does not change the capability of the current one.
+  member sends a random ID of its process with its peer frames and its `ViewAck`.
+  - The leader certifies above a row without a check of the other members.
+  - A snapshot above its row goes to its own route, `/raft/covered`, with the process of the
+    last peer frame of the receiver. Another process answers 409 before Raft sees the snapshot,
+    and Raft sends the snapshot again later.
 - **Record checkpoint:** only a live base pins its checkpoint. After the base moves, retention
   can delete the checkpoint that the record names, and a restart or a rebase then uses another
   checkpoint. The log cache does not send a record that names a checkpoint other than the base,

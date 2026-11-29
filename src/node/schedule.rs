@@ -16,7 +16,7 @@ impl Node {
     }
 
     /// The checkpoint to start, if one is due.
-    /// `Some(true)` builds a complete image; `Some(false)` only flushes state and truncates.
+    /// `Some(true)` serves a peer or a manual request; `Some(false)` only truncates the log.
     pub(super) fn checkpoint_due(&self) -> Option<bool> {
         // No checkpoint below the record can replace it. `certify_base` raises the base first.
         if self.base_below_record() {

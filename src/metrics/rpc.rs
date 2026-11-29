@@ -56,9 +56,7 @@ pub(crate) struct Method {
 impl Observer {
     pub fn new(registry: &Registry, level: super::MetricsLevel) -> Result<Self> {
         let vector = |name, help, labels: &[&str]| -> Result<IntCounterVec> {
-            let value = IntCounterVec::new(Opts::new(name, help), labels)?;
-            registry.register(Box::new(value.clone()))?;
-            Ok(value)
+            super::register(registry, IntCounterVec::new(Opts::new(name, help), labels)?)
         };
         let labels = ["grpc_type", "grpc_service", "grpc_method"];
         let started = vector("grpc_server_started_total", "Started RPCs.", &labels)?;
@@ -80,7 +78,7 @@ impl Observer {
         )?;
         let duration = match level {
             super::MetricsLevel::Basic => None,
-            super::MetricsLevel::Extensive => Some(super::state::register(
+            super::MetricsLevel::Extensive => Some(super::register(
                 registry,
                 prometheus::HistogramVec::new(
                     prometheus::HistogramOpts::new(
@@ -91,19 +89,15 @@ impl Observer {
                 )?,
             )?),
         };
-        let received_bytes = super::state::register(
+        let received_bytes = super::counter(
             registry,
-            IntCounter::new(
-                "etcd_network_client_grpc_received_bytes_total",
-                "Received protobuf payload bytes.",
-            )?,
+            "etcd_network_client_grpc_received_bytes_total",
+            "Received protobuf payload bytes.",
         )?;
-        let sent_bytes = super::state::register(
+        let sent_bytes = super::counter(
             registry,
-            IntCounter::new(
-                "etcd_network_client_grpc_sent_bytes_total",
-                "Sent protobuf payload bytes.",
-            )?,
+            "etcd_network_client_grpc_sent_bytes_total",
+            "Sent protobuf payload bytes.",
         )?;
         let mut methods = HashMap::new();
         let mut add = |service: &str, method: &str, shape| {

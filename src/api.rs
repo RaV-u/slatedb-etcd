@@ -175,8 +175,8 @@ async fn raft_message(State(state): State<ApiState>, headers: HeaderMap, body: B
     step_message(state, headers, message, size).await
 }
 
-/// Receive a view snapshot above its checkpoint row. The sender names the process that advertised
-/// the capability, and another process of this member refuses with 409.
+/// Receive a view snapshot above its checkpoint row. The sender names the process of the last
+/// transport frame of this member, and another process of this member refuses with 409.
 async fn covered_snapshot(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -262,7 +262,7 @@ struct ViewAck {
     checkpoints: std::collections::HashSet<uuid::Uuid>,
     /// A manual checkpoint on the member asks the leader to publish through this index.
     publish: Option<u64>,
-    /// The process of a member that installs a base above its checkpoint row.
+    /// The process of the member.
     coverage: Option<u64>,
     /// The health of the member's shared writer. The leader hands the writer after a writer
     /// fault only to a member that reports it.

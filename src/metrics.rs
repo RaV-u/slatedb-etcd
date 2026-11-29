@@ -16,6 +16,7 @@ use anyhow::Result;
 use axum::extract::State;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
+use prometheus::core::Collector;
 use prometheus::{
     exponential_buckets, Encoder, Histogram, HistogramOpts, IntCounter, IntGauge, Opts, Registry,
     TextEncoder,
@@ -28,6 +29,25 @@ pub enum MetricsLevel {
     #[default]
     Basic,
     Extensive,
+}
+
+/// Register `metric` in `registry` and return it.
+pub(crate) fn register<T: Collector + Clone + 'static>(
+    registry: &Registry,
+    metric: T,
+) -> Result<T> {
+    registry.register(Box::new(metric.clone()))?;
+    Ok(metric)
+}
+
+/// Register a new counter in `registry`.
+pub(crate) fn counter(registry: &Registry, name: &str, help: &str) -> Result<IntCounter> {
+    register(registry, IntCounter::new(name, help)?)
+}
+
+/// Register a new gauge in `registry`.
+pub(crate) fn gauge(registry: &Registry, name: &str, help: &str) -> Result<IntGauge> {
+    register(registry, IntGauge::new(name, help)?)
 }
 
 #[derive(Clone)]
@@ -111,14 +131,12 @@ impl Member {
         registry.register(Box::new(
             prometheus::process_collector::ProcessCollector::for_self(),
         ))?;
-        let scraping = state::register(
+        let scraping = gauge(
             &registry,
-            IntGauge::new(
-                "promhttp_metric_handler_requests_in_flight",
-                "Scrapes in progress.",
-            )?,
+            "promhttp_metric_handler_requests_in_flight",
+            "Scrapes in progress.",
         )?;
-        let scrapes = state::register(
+        let scrapes = register(
             &registry,
             prometheus::IntCounterVec::new(
                 Opts::new(
@@ -129,41 +147,36 @@ impl Member {
             )?,
         )?;
         scrapes.with_label_values(&["500"]);
-        let counter = |name, help| -> Result<IntCounter> {
-            let value = IntCounter::new(name, help)?;
-            registry.register(Box::new(value.clone()))?;
-            Ok(value)
-        };
         Ok(Self {
             leader_changes: counter(
+                &registry,
                 "etcd_server_leader_changes_seen_total",
                 "Leader changes seen.",
             )?,
             failed_proposals: counter(
+                &registry,
                 "etcd_server_proposals_failed_total",
                 "Failed consensus proposals.",
             )?,
             failed_read_indexes: counter(
+                &registry,
                 "etcd_server_read_indexes_failed_total",
                 "Failed Raft read proofs.",
             )?,
             refused_peer_stores: counter(
+                &registry,
                 "slatedb_etcd_peer_store_refusals_total",
                 "Peer requests refused because they name another shared store or none.",
             )?,
-            apply_held: state::register(
+            apply_held: gauge(
                 &registry,
-                IntGauge::new(
-                    "slatedb_etcd_apply_held",
-                    "1 while apply holds on an entry that met corrupt stored data.",
-                )?,
+                "slatedb_etcd_apply_held",
+                "1 while apply holds on an entry that met corrupt stored data.",
             )?,
-            apply_held_entries: state::register(
+            apply_held_entries: gauge(
                 &registry,
-                IntGauge::new(
-                    "slatedb_etcd_apply_held_entries",
-                    "Log entries above the entry that apply holds on.",
-                )?,
+                "slatedb_etcd_apply_held_entries",
+                "Log entries above the entry that apply holds on.",
             )?,
             registry,
             admin: std::sync::RwLock::new(admin),

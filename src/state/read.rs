@@ -17,8 +17,8 @@ pub(crate) struct ReadView {
 }
 
 impl StateMachine {
-    pub(crate) fn read_view(&self) -> Result<Arc<ReadView>> {
-        Ok(Arc::new(ReadView {
+    pub(crate) fn read_view(&self) -> Arc<ReadView> {
+        Arc::new(ReadView {
             metrics: self.metrics.clone(),
             state: self.pinned_state(),
             rows: self.rows.clone(),
@@ -28,7 +28,7 @@ impl StateMachine {
             leases: self.leases.clone(),
             keys: self.key_index.pin(self.applied),
             pin_max: self.shared.pin_max,
-        }))
+        })
     }
 }
 
@@ -181,7 +181,7 @@ mod tests {
             }
         };
         state.apply_etcd(1, &put(b"v1")).await.unwrap();
-        let first = state.read_view().unwrap();
+        let first = state.read_view();
         // Fill the shared row, then hit it.
         for _ in 0..2 {
             assert_eq!(value(first.clone()).await.unwrap(), b"v1");
@@ -189,7 +189,7 @@ mod tests {
         assert!(state.rows.get(b"key", state.applied, |_| ()).is_some());
         state.apply_etcd(2, &put(b"v2")).await.unwrap();
         assert!(state.rows.get(b"key", state.applied, |_| ()).is_none());
-        let second = state.read_view().unwrap();
+        let second = state.read_view();
         // The older view cannot install its row after the newer write.
         assert_eq!(value(first.clone()).await.unwrap(), b"v1");
         assert!(state.rows.get(b"key", state.applied, |_| ()).is_none());
@@ -206,7 +206,7 @@ mod tests {
             })),
         };
         state.apply_etcd(3, &delete).await.unwrap();
-        assert!(value(state.read_view().unwrap()).await.is_none());
+        assert!(value(state.read_view()).await.is_none());
         assert_eq!(value(second).await.unwrap(), b"v2");
         state.close().await.unwrap();
     }
@@ -228,7 +228,7 @@ mod tests {
             .unwrap()
             .result
             .unwrap();
-        let old = state.read_view().unwrap();
+        let old = state.read_view();
         state
             .apply_etcd(2, &put(b"new"))
             .await
@@ -267,7 +267,7 @@ mod tests {
                 .result
                 .unwrap();
         }
-        let current = state.read_view().unwrap();
+        let current = state.read_view();
         for revision in [0, 2] {
             let read = RequestOp {
                 request: Some(Op::RequestRange(RangeRequest {
@@ -335,14 +335,14 @@ mod tests {
         for key in [b"a", b"b", b"c", b"d"] {
             apply(&mut state, put(key)).await;
         }
-        let first = state.read_view().unwrap();
+        let first = state.read_view();
         apply(&mut state, put(b"b")).await;
         apply(&mut state, delete(b"b", b"d")).await;
         apply(&mut state, put(b"e")).await;
-        let second = state.read_view().unwrap();
+        let second = state.read_view();
         apply(&mut state, put(b"c")).await;
         apply(&mut state, delete(b"a", b"")).await;
-        let third = state.read_view().unwrap();
+        let third = state.read_view();
         // (key, end, limit) -> (count, rows, more) at each view.
         // (count, rows, more) at the first, second, and third view.
         type Expected = [(i64, usize, bool); 3];
@@ -628,7 +628,7 @@ mod tests {
                             .unwrap();
                     }
                     _ => {
-                        views.push((state.read_view().unwrap(), model.clone()));
+                        views.push((state.read_view(), model.clone()));
                         if views.len() > 4 {
                             views.remove(random(views.len() as u64) as usize);
                         }
@@ -637,7 +637,7 @@ mod tests {
                 for (view, expected) in &views {
                     check_view(view, expected, &mut random).await;
                 }
-                check_view(&state.read_view().unwrap(), &model, &mut random).await;
+                check_view(&state.read_view(), &model, &mut random).await;
             }
             views.clear();
             // One more batch folds the remaining history.

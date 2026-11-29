@@ -1,7 +1,8 @@
 //! Writer faults in shared mode: classification, the health record, the handoff target, and
 //! the member that stays up while its writer fails.
 
-use super::super::tests::{eventually, new_writer, status};
+pub(super) use super::super::tests::channel;
+use super::super::tests::{eventually, new_writer, shared_config, status};
 use super::*;
 use crate::object::faults::{
     FaultStore, CORRUPT_MANIFEST, DELAY_SHARED, FAIL_PUT, FAIL_STATE_PUT, PAUSE_MANIFEST_READ,
@@ -1480,23 +1481,6 @@ async fn a_data_error_halts_the_writer_and_keeps_the_member() {
     // The 30 s wait runs with no step timer, so it cannot turn into a stall.
     assert!(health.record().due.is_none());
     leader.close().await;
-}
-
-fn shared_config(dir: &std::path::Path, faults: &Arc<FaultStore>) -> ServerConfig {
-    let mut config = ServerConfig::single_node(
-        dir,
-        crate::object::Config::Test(faults.clone(), "root".into()),
-    );
-    config.view_max_age = Duration::from_millis(100);
-    config
-}
-
-pub(super) async fn channel(server: &Server) -> tonic::transport::Channel {
-    tonic::transport::Endpoint::from_shared(server.client_url())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap()
 }
 
 fn put(key: &str, value: &str) -> PutRequest {

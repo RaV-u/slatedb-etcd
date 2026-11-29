@@ -32,7 +32,7 @@ pub(super) struct Checkpointer {
     /// The index of the last applied membership change. A checkpoint must cover it.
     membership: u64,
     /// The built checkpoint that waits for its log job.
-    built: Option<(u64, ConfState, Option<PreparedCheckpoint>)>,
+    built: Option<(u64, ConfState, PreparedCheckpoint)>,
     /// Manual checkpoint requests: the commit index at the request, and the reply.
     waiters: Vec<(u64, Response)>,
     /// Fault injection: the wait before a checkpoint job builds its image.
@@ -98,7 +98,7 @@ impl Checkpointer {
     }
 
     /// The checkpoint to start at `applied` with the record at `record`, if one is due.
-    /// `Some(true)` builds a complete image; `Some(false)` only flushes state and truncates.
+    /// `Some(true)` serves a peer or a manual request; `Some(false)` only truncates the log.
     ///
     /// `held` tells that the automatic checkpoint is due and that a follower needs the log. The
     /// caller also checks that no peer receives an image before a truncation.
@@ -143,7 +143,7 @@ impl Checkpointer {
         &mut self,
         index: u64,
         conf: ConfState,
-        image: Option<PreparedCheckpoint>,
+        image: PreparedCheckpoint,
     ) -> Result<()> {
         ensure!(self.built.is_none(), "overlapping checkpoint results");
         self.built = Some((index, conf, image));
@@ -162,7 +162,7 @@ impl Checkpointer {
     }
 
     /// Take the built checkpoint for its log job.
-    pub(super) fn take_built(&mut self) -> Option<(u64, ConfState, Option<PreparedCheckpoint>)> {
+    pub(super) fn take_built(&mut self) -> Option<(u64, ConfState, PreparedCheckpoint)> {
         self.built.take()
     }
 

@@ -1762,10 +1762,8 @@ async fn checkpoint_memory_does_not_use_the_entry_admission_budget() {
         log::Job::Checkpoint {
             conf: node.state.members.conf(),
             index: node.state.applied,
-            image: Some(
-                PreparedCheckpoint::write(&node.options.dir.join("raft"), vec![0; size].into())
-                    .unwrap(),
-            ),
+            image: PreparedCheckpoint::write(&node.options.dir.join("raft"), vec![0; size].into())
+                .unwrap(),
         },
         None,
         None,
@@ -2435,7 +2433,7 @@ async fn a_failed_checkpoint_read_keeps_the_node_and_its_record() {
     let built = apply::Built {
         index,
         conf,
-        result: Ok(Some(image.unwrap())),
+        result: Ok(image.unwrap()),
     };
     node.finish_output(Output::Checkpoint(Some(built))).unwrap();
     node.drive_ready().await.unwrap();
@@ -2450,13 +2448,12 @@ async fn state_behind_a_truncated_log_stops_startup() {
     seed_log(dir.path(), 10);
     let mut storage =
         RaftStorage::open(&dir.path().join("raft"), 1, "worker-test", vec![1, 2, 3]).unwrap();
-    // Model lost object storage after a truncation without an image.
+    // Model lost object storage after a truncation with a record of another format.
     storage
-        .publish_checkpoint(
+        .checkpoint_with_conf(
             5,
-            None,
+            b"image".to_vec(),
             raft::eraftpb::ConfState::from((vec![1, 2, 3], vec![])),
-            false,
         )
         .unwrap();
     drop(storage);

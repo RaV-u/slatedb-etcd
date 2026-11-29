@@ -1219,7 +1219,7 @@ mod tests {
 
     fn feed_state(state: &StateMachine) -> FeedState {
         FeedState {
-            view: state.read_view().unwrap(),
+            view: state.read_view(),
             header: ResponseHeader {
                 member_id: 9,
                 ..Default::default()
