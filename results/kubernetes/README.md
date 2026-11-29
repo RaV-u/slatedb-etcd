@@ -37,9 +37,12 @@ against slatedb-etcd and etcd v3.6.5. kube-apiserver runs in each test process.
 | etcd v3.6.5 | 527 | 2 | 4 |
 | slatedb-etcd | 523 | 6 | 4 |
 
-The 4 extra failures have one cause. slatedb-etcd rejects a request of 1.5 MiB to 2 MiB with a
-gRPC `OutOfRange` error. etcd returns `InvalidArgument` "etcdserver: request is too large", and
-kube-apiserver then retries the write without `managedFields`.
+Five top-level tests (6 leaf cases) failed only on slatedb-etcd. One KMS timing test failed only
+on etcd, and passed on a second run. The tracing test failed on both. The net difference is 4.
+
+The 5 slatedb-etcd failures have one cause. slatedb-etcd rejects a request of 1.5 MiB to 2 MiB
+with a gRPC `OutOfRange` error. etcd returns `InvalidArgument` "etcdserver: request is too large",
+and kube-apiserver then retries the write without `managedFields`.
 
 ## Open work
 

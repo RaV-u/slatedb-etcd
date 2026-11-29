@@ -1,23 +1,30 @@
 # Kubernetes integration tests
 
-This report runs original Kubernetes integration packages against etcd and against the service.
-Each test starts kube-apiserver in the test process. `KUBE_INTEGRATION_ETCD_URL` names the
+This report runs 53 original Kubernetes integration packages against etcd and against the
+service. Each test starts kube-apiserver in the test process. `KUBE_INTEGRATION_ETCD_URL` names the
 backend. [scripts/check-kubernetes-integration.py](../../scripts/check-kubernetes-integration.py)
 starts both backends and runs the packages.
 
 ## Result
 
-The service failed 5 top-level tests (6 leaf cases) that pass on etcd. All have one cause. The
-service rejects a request of 1.5 MiB to 2 MiB with a different gRPC error from etcd.
-No other test result differs between the backends.
+Seven top-level tests failed on etcd or on the service:
+
+- 5 top-level tests (6 leaf cases) failed only on the service. They have one cause. The service
+  rejects a request of 1.5 MiB to 2 MiB with a different gRPC error from etcd.
+- 1 test failed only on etcd. It is a KMS timing case, and it passed on a second run.
+- 1 test failed on both backends. It is the tracing test.
+
+Thus the service has 6 top-level failures and etcd has 2. The net difference is 4.
+All other results are the same on both backends.
 
 | Backend | Top-level pass | Fail | Skip | Leaf pass | Fail | Skip |
 | --- | --- | --- | --- | --- | --- | --- |
-| etcd v3.6.5 | 424 | 2 | 3 | 4,523 | 7 | 5 |
-| Service | 420 | 6 | 3 | 4,518 | 12 | 5 |
+| etcd v3.6.5 | 527 | 2 | 4 | 6,572 | 7 | 28 |
+| Service | 523 | 6 | 4 | 6,567 | 12 | 28 |
 
-These counts are for the 42 packages of the main run. The [second run](#second-run) adds 11
-packages with 104 top-level tests and no differences.
+The 53 packages ran in two commands with new clusters each time. The main run had 42 packages:
+424/2/3 top-level tests on etcd and 420/6/3 on the service. The [second run](#second-run) had
+11 packages, with 103/0/1 on both backends.
 
 ## Environment
 
@@ -190,11 +197,22 @@ and one skip at the top level, and 2,049 leaf passes and 23 leaf skips.
 
 ## Reproduce
 
+This command runs all 53 packages. `--packages all` is the default.
+
 ```sh
 git clone --depth 1 --branch v1.34.1 https://github.com/kubernetes/kubernetes.git ../kubernetes
 python3 scripts/rustfs_fixture.py -- python3 scripts/check-kubernetes-integration.py \
-    --kubernetes ../kubernetes --etcd ../etcd-v3.6.5-linux-amd64/etcd
+    --kubernetes ../kubernetes --etcd ../etcd-v3.6.5-linux-amd64/etcd --packages all
 ```
+
+This report used two commands, each with its own `--work` directory. The first selected
+`--packages main` (42 packages). The second selected `--packages extra` (11 packages).
+A rerun of the failed tests added `--run` and selected three packages.
+
+Each run deletes the member data and logs of an earlier run in its work directory.
+The exit status is 1 for an incomplete comparison or a service-only failure.
+A comparison is incomplete if a package is missing, does not build, or has no usable result.
+`summary.json` lists these packages under `incomplete`.
 
 Raw `test2json` logs and `summary.json` go to `tmp/kubernetes-integration/`. One package log can
 exceed 600 MB. The raw logs of this report are not in the repository.
