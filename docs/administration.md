@@ -49,7 +49,8 @@ The peer listener carries Raft, forwarded requests, and trusted diagnostic contr
 The client listener carries only gRPC services and cannot supply a forwarded peer identity.
 Remote listeners require `--allow-remote` and mutual TLS on separate ports.
 See [remote storage](remote-storage.md). Certificate reload remains future work.
-The server does not generate automatic TLS certificates.
+`--auto-tls` and `--peer-auto-tls` generate self-signed certificates, as in etcd. See
+[configuration](configuration.md#tls-and-auth).
 
 ## Member changes
 

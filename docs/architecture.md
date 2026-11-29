@@ -1,9 +1,8 @@
-# Architecture and implementation plan
+# Architecture
 
-This document defines the storage contract, execution model, and project roadmap.
-The current service separates Raft, log I/O, state apply, and pinned KV reads.
+This document defines the storage contract and the execution model of the service.
+The service separates Raft, log I/O, state apply, and pinned KV reads.
 It groups ordinary Put entries and stores KV logs, history, and Watch journals as protobuf.
-Sections marked as targets describe work that is not implemented yet.
 See [module boundaries](modules.md) for the code map and change rules.
 
 ## Purpose and scope
@@ -39,11 +38,11 @@ flowchart TB
     Leader <-->|Raft messages| FollowerB[Follower B]
     Leader <-->|Raft messages| FollowerC[Follower C]
     Leader --> LogA[Local raft-engine]
-    Leader --> StateA[SlateDB state machine]
     FollowerB --> LogB[Local raft-engine]
-    FollowerB --> StateB[SlateDB state machine]
     FollowerC --> LogC[Local raft-engine]
-    FollowerC --> StateC[SlateDB state machine]
+    Leader -->|writes| State[One shared SlateDB in S3]
+    State -.->|checkpoints| FollowerB
+    State -.->|checkpoints| FollowerC
 ```
 
 Each replica runs the same components. A follower forwards operations that require the leader.
@@ -96,9 +95,21 @@ snapshot at the applied index fills an unknown term in memory and must match a k
 Logical images and native backups omit the row. Install takes the term from the Raft snapshot
 metadata. A restore starts in term 1 at the copied row count plus one.
 
+### Encoding
+
+The log stores a protobuf envelope. KV commands contain typed requests and optional credentials.
+Administrative commands use JSON inside the same envelope. The diagnostic HTTP API also uses JSON.
+This avoids JSON number arrays on the common replicated KV path.
+Each JSON command names its variant, for example `{"CompactStep":{"id":"..."}}`. An unknown
+variant, an unknown direct field of a command, or a field with a wrong type does not decode, and
+apply stops. An unknown field in a deeper request struct is ignored.
+MVCC versions and Watch journals use protobuf messages. Native snapshots retain a binary envelope.
+Storage format 4 rejects a format 3 data directory. There is no migration or dual decoder. The
+native backup format stays 4.
+
 ## Durability and ordering contract
 
-The service must preserve these rules across every implementation phase:
+The service must preserve these rules:
 
 1. Persist terms, votes, and entries before sending dependent vote or append acknowledgements.
 2. Apply only the committed entries that Raft delivered through Ready. Raft delivers them only
@@ -121,6 +132,10 @@ SlateDB's native WAL is disabled. The Raft log protects committed state before f
 This removes a separate SlateDB WAL write from the normal commit path.
 It does not remove local disk writes or the need for a quorum.
 A timeout or leader change can leave a request's result unknown. There is no retry deduplication.
+Diagnostic `/kv` reads enter the Raft log as barriers. The etcd gRPC read path uses ReadIndex.
+Raft Engine comes from upstream commit `32b68d36ca`; see [dependencies](dependencies.md).
+That commit keeps a separate thread cache for each open log instance, and its explicit sync
+reaches the file system even when no new write batch exists.
 
 ## Thread model
 
@@ -200,6 +215,13 @@ them can wait.
 New proposals are rejected at 1,024 committed but unapplied entries.
 These limits bound queued work; they do not impose a total storage quota.
 
+While apply or log I/O falls behind, the leader holds client writes before proposal. Puts,
+transactions, deletes, Lease and Auth writes, and compactions share one FIFO queue. It holds up
+to 8,192 writes and 32 MiB of encoded data. Membership changes fail at once instead.
+A write that waits five seconds fails with `too many requests`, like etcd's apply-lag error.
+A leadership change fails queued writes with `not leader` before Raft can propose them.
+A cancelled client drops its queued write. Every queued-write error means it was not proposed.
+
 Completion reports carry the applied index, revision, compaction boundary, and lease metadata.
 The Raft owner uses this cached metadata for status, admission, and lease scheduling.
 It never treats a submitted batch as completed work.
@@ -215,6 +237,13 @@ KV reads execute outside the apply queue. Diagnostic queries receive service bet
 A slow worker must delay client completion without delaying Raft heartbeats.
 Worker failure or panic must terminate the node. Shutdown must stop the worker and wait for exit.
 The deterministic driver executes the same worker jobs under an explicit scheduler.
+The apply worker is a Tokio task. It shares CPU and disk with the rest of the process.
+
+Status reports `apply_lag`, `apply_busy`, `apply_target`, and `queued_state_reads`.
+`apply_paused` names the entry that apply waits on after a storage error, with `held`, `reason`,
+`paused_ms`, and `log_alarm`. It is `null` while apply runs. `apply_held_at` keeps the held entry
+until apply passes it, also after a snapshot ended the held job.
+`state_write_batches` counts state storage writes since startup, including non-Put operations.
 
 ## ReadIndex protocol
 
@@ -256,7 +285,39 @@ time and the revision of the pinned view.
 At most 256 ReadIndex requests can wait. These requests do not append log entries.
 Unconfirmed requests retry every two Raft ticks until confirmation, cancellation, or timeout.
 Retries cover lost messages and reads dropped before a new leader commits its first entry.
+Read completions omit unchanged member, Auth, and Lease metadata, and do not move the apply index.
 
+The gRPC service admits 192 linearizable KV reads at a time. Up to 8,192 more wait for admission.
+A waiter that gets no slot in ten seconds fails with `Unavailable: request timed out`.
+A cancelled client releases its waiting slot.
+Matching wide reads can share a scan after each has a quorum proof. They use one pinned view,
+the same request, and the same credentials. Each RPC owns its response before encoding it.
+The gRPC KV path passes typed responses internally. Diagnostic callers retain JSON responses.
+
+### Scan memory
+
+A streaming scan is a current Range in key order without revision filters. It decodes at most
+`limit` rows and stops at its 4 MiB row budget. Shared scans hold at most 3 x (4 MiB + one row)
+of decoded rows. The exclusive read keeps the old single-read bound: its result size, up to the
+logical data size. The two cases never overlap.
+The response assembly keeps at most `limit` rows: key order streams them, and other sort orders
+keep the best `limit` rows in a heap. A sorted Range without a limit keeps every row.
+As in etcd, a sort target without a sort order or revision filters sorts only the first
+`limit + 1` keys. A pinned current scan stops there because its key order holds the count;
+a historical scan still reads the rest of the interval to count it.
+Some sources hold more before the assembly: a journal page holds `limit + 1` rows, and a Range
+after a write in the same transaction loads the whole interval into the overlay merge.
+Current scans and history scans decode only the key and revision fields for counts, revision
+filters, and rows that the limit drops. A value sort decodes the value of each matching row to
+compare it, and keeps only the best `limit`. Other orders decode the value of a kept row alone.
+`count_only` and `keys_only` reads from these scans keep no values, except that `keys_only`
+keeps values for `SORT_VALUE` until the sort ends. Point reads, journal pages, the history
+fallback for keys with many versions, and the write-transaction overlay decode whole rows.
+These bounds limit tasks, retained views, and scan rows, not encoded response bytes, as in etcd.
+
+The Raft owner publishes the current leader ID to the gRPC service, so a follower routes an
+ordinary Put directly to that leader. The receiving member checks leadership. A forwarded
+request makes at most one peer RPC. Forwarded writes use a separate admission queue.
 Forwarded KV results wait for local apply through the revision in the leader response.
 The follower resolves routes from its applied membership. It subscribes once per server.
 A local revision counter advances after the apply worker installs the state.
@@ -348,6 +409,9 @@ Compressed term runs preserve synchronous term lookup across the retained log.
 | Disk read results | 16 MiB | Admit one fetch or one result window |
 | Term metadata | 1 MiB | Charge 64 bytes for each term run; stop on exhaustion |
 
+The `--log-*-bytes` flags in [configuration](configuration.md#storage-and-log-memory) set the
+limits.
+
 Entry charges use encoded size plus 256 bytes of structure allowance.
 These are accounting limits for owned log pools, not process RSS limits.
 Raft, transport, apply batches, snapshots, raft-engine indexes, and SlateDB have separate
@@ -388,9 +452,12 @@ A member that is the only voter campaigns when the loop starts, like etcd's elec
 It waits for its election timeout instead when its committed backlog leaves the pending log no
 room for the term-start entries.
 
-Status separates `raft_commit_index` from durable `commit_index`.
-It also exposes `cached_last_log_index`, `log_busy`, queued log jobs and bytes, and pending reads.
-`log_memory` reports each pool, its limit, cache misses, disk reads, evictions, and stale results.
+Status separates `raft_commit_index`, the log-worker-confirmed `commit_index`, and
+`applied_index`. It also reports `cached_last_log_index`, `log_busy`, `queued_log_jobs`,
+`queued_log_bytes`, `queued_snapshot_bytes`, `pending_read_indexes`, and
+`pending_revision_waiters`.
+`log_memory` reports each pool, its limit, hits, misses, disk reads, evictions, and stale results.
+The [diagnostic APIs](diagnostics.md) inject log write and read faults.
 Snapshot installation waits if the memory view contains a snapshot that is not durable yet.
 Entry selection pauses until that snapshot becomes durable.
 Apply cannot select entries from a cache prefix that the new snapshot removed.
@@ -437,7 +504,8 @@ Each request reads earlier writes from a temporary overlay and retains its own e
 The overlay merges point reads and key index lookups only.
 It checks group writes first, then the key index or the small current-row cache, then SlateDB.
 A request that scans current or historical rows therefore starts a new group.
-Under Auth, a leased put also starts a group, because its permission check scans current keys.
+Under Auth, a leased Put also starts a group. Its permission check reads the keys of the lease
+from the applied key index, which does not hold the earlier writes of the group.
 Quota accounting includes each successful request before it checks the next request.
 The storage write includes all mutations and the last covered apply marker at one SlateDB sequence.
 The owner publishes the read view after the storage write. Most replies also wait for that write.
@@ -472,11 +540,22 @@ A manual checkpoint request waits for the Raft commit index observed when the re
 It returns when the member's base covers that index. A leader sends the base record when Raft
 requests a snapshot that local storage cannot supply. The follower opens the named checkpoint.
 No data copy takes place. See [shared state](shared-state.md#install).
+The checkpoint job reads the base membership for the ConfState of the record. It scans no rows.
 A blocking worker writes and syncs each local snapshot record under a unique temporary name.
 The WAL worker renames the record and syncs its directory before it publishes the reference.
 One synced WAL batch publishes its index, size, CRC32C, and metadata with log truncation.
 The worker can then retire the previous file and reclaim covered WAL segments.
 On restart, the worker verifies the referenced file before removing unpublished or retired files.
+Restart opens a checkpoint at or above the truncation index and replays the later entries.
+If state is behind the record, startup stops with an explicit error.
+The record is a small descriptor, so the 64 MiB peer HTTP body limit does not bound the state.
+Members use different positions in each automatic checkpoint interval. Their rank in the
+configured peer list sets the position. Manual checkpoints bypass this schedule.
+`durable_applied_index` in status is the last checkpoint or compaction boundary that the member
+stored. `snapshot_index` is the durable log GC boundary.
+SlateDB polls compaction and manifest updates every 100 ms. Slower polling caused L0 backpressure
+during repeated checkpoints in [an earlier run](../results/before-background-snapshots.json).
+Cloud deployments need their own polling and cost policy.
 
 On receipt, persist the record and its WAL reference before installing the snapshot.
 The worker must install it before applying later entries.
@@ -497,24 +576,149 @@ A crash after snapshot persistence but before state installation is recoverable.
 Startup repeats installation from the durable snapshot payload.
 No checkpoint may truncate entries above its pinned apply index.
 
-## MVCC, Watch, and Lease
+## MVCC storage
 
-The current index serves point and range reads. History retains versions and tombstones.
-Logical compaction retains the boundary version and deletes older redundant versions.
-MVCC compaction and Raft log reclamation are separate operations.
+SlateDB stores the current value for each key and one history record for each changed revision.
+History records include deletions. The revision, key changes, and Raft apply marker use one batch.
+Raft log replay and full snapshots restore both current state and historical versions.
+The revision is independent of the SlateDB sequence number, which tracks the Raft apply index.
 
-Each mutation stores ordered Watch events in the same batch as its key changes and revision.
-Watch reads this journal after reconnect, restart, or snapshot installation.
-Progress must not pass undelivered events. Compacted history produces a cancellation.
+Point reads use the current-key index. Current range reads scan the requested key interval.
+History rows sort by user key and then by revision, because the hex key encoding keeps key order.
+A historical point read uses one descending scan that ends at the requested revision.
+Two historical Range kinds first try the Watch journal after their revision: a count-only Range,
+and a key-ordered Range with a positive limit and no filters.
+A key that no later journal event names has the same current row now as at the revision.
+The Range merges those current rows with the versions at the revision of the named keys.
+It stops after `limit + 1` rows. Its count starts from the current-key count of the pinned view.
+Each named key then adds or removes one. The first later event of a key shows whether the key
+was live at the revision: a delete removes a live key, and a Put of a live key keeps its create
+revision. The count therefore reads no history. Only named keys inside the page read a version.
+The journal row of a revision shares its batch, and compaction keeps rows after the boundary.
+The journal scan decodes only the event keys, types, and revisions, and the Range keeps at most
+`limit + 1` old values.
+A page then costs about `limit` rows plus a key decode of the writes after its revision.
+It does not depend on the history size.
+The count also walks the in-memory key order of the interval, as a current-revision count does.
+Debug builds also read the history rows and check the result against them.
 
-The leader proposes lease expiry. Followers never delete keys from local lease clocks.
-The leader proposes expiry only after the deadline passes. Later renewals in that term fail.
-Expiry includes the grant generation, so an obsolete expiry cannot delete a new grant.
-Revocation deletes all attached keys and records their Watch events at one revision.
+The other historical Ranges read the history rows of their key interval.
+These are the sorted, filtered, or unlimited Ranges that are not count-only.
+A Range also falls back when the view has no key order, or when the later journal has more
+events than 1024 or the current-key count of the interval, whichever is larger.
+This scan reads the versions of a key up to the revision by row key and decodes only one.
+It reads up to eight later versions and then seeks past the rest.
+A key with more than 16 versions up to the revision reads its current row instead.
+If that row is newer than the revision, one descending scan reads the version.
+The cost is about one row and one seek per key in the interval.
+The scan passes each live row to the same response assembly as current Ranges, so a historical
+Range also keeps at most `limit` rows. It decodes a value only for a kept row or, in a value
+sort, to compare it. A key read through its current row or the descending scan decodes the
+whole row.
+Range scans set `cache_blocks`, so repeated scans read blocks from the state block cache.
+SlateDB scans otherwise bypass that cache and fetch every block from the object store.
 
-Leader promotion currently resets each surviving lease to its full granted TTL.
-Remaining TTL is not checkpointed. Loss of quorum delays committed expiry.
-A renewal waits until the leader applies its ReadIndex proof index.
+Compact stores the boundary and a progress record with the apply marker in one SlateDB batch.
+It does not advance the KV revision. Reads below the boundary return the standard
+compacted-revision error at once. Reads at the boundary remain valid.
+
+Compaction keeps the latest version at or before the boundary for each key, including tombstones.
+It keeps all newer versions. Current keys and their revision metadata remain unchanged.
+Restart and snapshot installation restore the boundary, the progress record, and retained history.
+Raft log GC remains separate from MVCC compaction.
+
+Physical removal runs in later `CompactStep` Raft entries. The leader proposes one step at a time
+and pauses 2 ms between steps. Each step scans about 2,048 rows and writes one SlateDB batch.
+A step first hashes the rows for the retained compaction hash. It then removes old history
+versions and their hash records in key order, removes old Watch events, and finishes the hash.
+All versions of one key change in the same step. Every replica applies the same steps at the
+same indexes, so the logical size and snapshots stay deterministic.
+The progress record shares each step batch with the apply marker. A restart replays lost steps
+from the Raft log. A later Compact waits in the record until earlier boundaries finish.
+HashKV skips rows that the pending pass will remove, so its result does not depend on progress.
+Quota accounting uses the stored row lengths. Each deleted row contributes its original size once.
+
+Apply compares the logical size with the quota of the cluster claim. Every replica reads the
+same claim, so every replica applies one quota. See [quota](operations.md#quota).
+
+The `etcd/members` row also counts toward the logical size, so every replica must store the
+same bytes. The membership that a member builds from its `--peer` and `--client-peer` flags stays
+in memory. The leader proposes `SeedMembers` right after its election. On a state without the
+row, this entry stores the membership of the leader. Later, cluster commands change the stored
+row, and a rejected command writes nothing. Raft snapshots carry the stored row and nothing
+else. Each seed also carries a digest of the row of the leader. See
+[membership row](operations.md#membership-row).
+
+A physical reply requires the finished pass and a member base that covers its own Compact index.
+Writes can apply while the reply waits.
+These replies do not use the 5 s proposal timeout. They wait until the client disconnects.
+A forwarding member also waits for a base that covers the boundary.
+A repeated physical request marks the pending boundary as physical. It waits for that boundary
+before it returns the compacted error.
+A storage error pauses apply on the step, which then runs again. See
+[read faults](shared-state.md#read-faults).
+Defragment rewrites the current SST set and waits for manifest publication.
+SlateDB garbage collection reclaims obsolete objects later. Pinned checkpoints can retain them.
+
+The diagnostic JSON keyspace is separate from the etcd keyspace and does not affect etcd revisions.
+
+## Watch and Lease
+
+Each MVCC write stores ordered Watch events with the key changes and revision in one batch.
+The [key index](#key-index) section describes how an event refers to its previous value.
+A transaction keeps request order within one revision. Lease revocation deletes all attached keys
+at one revision. Watch replay uses this journal after restart and snapshot installation.
+Compaction removes events below the boundary. Events at the boundary remain available.
+Previous values are omitted when the revision before the event is below the boundary.
+A watch that needs compacted history is cancelled. Progress never passes undelivered events.
+
+Watch runs on the receiving replica and can lag the leader. It does not provide linearizable reads.
+After each apply job, the node publishes the new read view, then that job's journal rows.
+The feed is an in-memory broadcast channel with 1,024 batches.
+A batch with more than 128 KiB of journal rows, or a snapshot installation, is incomplete.
+Each stream filters feed events in memory for its synced watchers.
+A watcher that starts in history, follows a feed gap, or follows an incomplete batch reads the
+journal from the newest pinned view. That scan runs in the stream task, not on the apply worker.
+One scan page serves all such watchers of the stream and contains at most 32 revisions.
+Each delivered revision advances the watcher start revision, so the feed handoff has no duplicates.
+The output channel buffers 32 responses.
+Each stream supports at most 1,024 watches.
+Automatic progress uses the configured progress interval, 10 seconds by default.
+A stream check runs at that interval, or every second if shorter. It sends automatic progress and
+rechecks token expiry.
+Progress replies follow all events through their reported revision. Future watches delay progress.
+The fragment option splits large responses near 1 MiB. Each encoded response must fit within 64 MiB.
+
+Lease grants, revocations, expiry, TTL queries, and listing enter Raft.
+The leader serves KeepAlive without a Raft entry or a disk write, as etcd does.
+A follower returns `not leader`, and its gRPC layer forwards the request to the leader.
+Each renewal waits for a ReadIndex proof from a quorum in the current term.
+Renewals that arrive during one proof round share the next proof.
+The leader then waits until it applies the proof index and extends its in-memory deadline.
+A minority leader cannot get a proof, so it cannot acknowledge a renewal.
+The leader measures expiry with a monotonic clock.
+
+The leader proposes expiry only after the deadline passes. A renewal after the deadline fails.
+It returns TTL 0, and the deadline does not move again in that term.
+So an expiry proposal in one term cannot race a renewal in the same term.
+An expiry proposal from an older term commits before the first entry of the current term.
+A renewal waits for apply through its proof index, so it sees the result of that expiry.
+Expiry also includes the lease grant generation. An old expiry cannot remove a new grant.
+With Auth enabled, KeepAlive keeps its Raft path, because apply checks attached key permissions.
+That entry sets a new generation, so an older expiry has no effect on the renewed lease.
+Lease metadata, attached key deletion, Watch events, and the apply marker commit together.
+Followers do not expire leases from their local clocks. SlateDB TTL does not control leases.
+
+The minimum TTL is two seconds. A new leader gives each surviving lease its full granted TTL
+plus the longest election timeout, two seconds by default. etcd's Promote adds the same extension.
+Local renewals are lost on leader change. The service does not checkpoint remaining TTL.
+A renewal is cancelled if apply reaches its proof index more than that extension after the proof.
+The old leader therefore cannot promise a deadline later than the one the next leader sets.
+Repeated leader changes can extend a lease's lifetime.
+Loss of quorum delays deletion until a majority can commit it. Clients must not treat TTL as a
+maximum lifetime or use lease expiry alone to fence external writes.
+Lease key lookup and revocation read the keys of the lease from the key index, not from a scan.
+Revocation deletes each attached key, so a lease with many keys can delay the apply worker.
 
 ## Authentication and administration
 
@@ -554,6 +758,7 @@ The apply worker keeps a derived count of keys and values under `etcd/`.
 Each batch keeps the final mutation per key and reads each old value once.
 The worker updates the counter only after the overlay accepts the atomic batch.
 Quota reads cost O(1). The key index supplies old current-row lengths without a read.
+Append-only MVCC, Watch, and hash records skip quota lookups for keys absent before the batch.
 Other changed logical keys with unknown lengths cost one point read each.
 Each state batch stores the counter in `meta/logical-size`. Startup and install read it.
 They scan the N logical records once when the row is absent, when its index is not the apply
@@ -562,7 +767,8 @@ matching counter and compares the two. A release build uses a matching, complete
 Snapshot replacement uses the same batch path.
 Snapshot import accepts only the current format, version 4.
 Each member caches immutable SST data in two weighted Moka caches. Each has 64 MiB by default.
-One holds data blocks. The other holds SST indexes, filters, and stats.
+One holds data blocks. The other holds SST indexes, filters, and stats. A third 64 MiB cache
+holds current rows for linearizable point reads, and a local disk cache holds SST parts.
 Moka admits an entry only if it is more frequent than all entries it would evict together.
 A shared cache full of 4 KiB blocks thus rejects every multi-MiB SST index.
 These budgets are separate from Raft log memory. They have no time-based expiry.
@@ -576,7 +782,7 @@ Defragment rewrites SSTs through the SlateDB compactor.
 Both operations run on the apply worker. Slow state work cannot stop Raft heartbeats.
 Compactor failures return RPC errors; they do not stop the Raft owner.
 Native snapshot export includes SHA-256 and uses bounded response chunks. It streams the image
-from a pinned view.
+from a pinned view. Its cost grows with the live rows and the retained history.
 Snapshots contain authentication, membership, alarms, leases, and revision metadata together.
 
 ## Monitoring
@@ -596,90 +802,14 @@ Cross-host operation needs secure peer transport, identity checks, and operation
 Measurements must include the real gRPC and MVCC path, remote storage, and independent disks.
 Local JSON benchmarks do not establish remote-store latency or cost.
 
-## Roadmap and exit criteria
+## Limits
 
-| Phase | Deliverable | Exit criterion |
-| --- | --- | --- |
-| 1 | Isolate state apply and reads from Raft | Slow apply preserves heartbeats and reply ordering |
-| 2 | ReadIndex and bounded log I/O | Preserve read, durable, and memory barriers |
-| 3 | TLS, Auth, membership, and Maintenance | Matching upstream cases run without skips |
-| 4 | Remote store and cross-host tests | Recovery and measured costs use real storage |
-| 5 | Object-reference snapshots and lease indexes | Bound transfer and scan work for large state |
-| 6 | Wider fault injection and simulation | Reproduce storage and clock fault regressions |
+- Large scans do not have bounded memory yet. A Lease change that runs while a read view holds
+  the lease table copies the whole table.
+- Remote tests use three local guests, not independent hosts or availability zones.
+- DST controls log job execution and completion through the real storage executor. It does not
+  simulate partial sector writes, operating-system scheduling, or SlateDB background work.
+- Mixed binary versions are outside the contract.
 
-Phases 1 and 2 now separate state work and log I/O from the Raft owner.
-The apply worker remains a Tokio task and shares CPU and disk resources with other process work.
-Large scans, native backups, and lease metadata copies still need bounded work and memory controls.
-Phase 4 now includes S3, remote mutual TLS, object faults, and three-guest recovery tests.
-Independent physical hosts, availability zones, and object cost measurements remain open.
-Raft snapshots now name a `view-` checkpoint, so an install copies no data.
-Phase 3 now includes local administrative and secure transport tests.
-Its remaining format and deployment limits appear in [administration](administration.md).
-
-The phase 2 tests cover quorum loss, apply lag, read cancellation, and unchanged log write counts.
-They cover delayed log writes, failed writes, delayed checkpoint publication, and worker failure.
-DST controls log execution and completion separately from state application.
-It injects disk write and read failures, restarts nodes, and checks persistence-dependent messages.
-A 1 KiB cache forces eviction. Each schedule checks pool limits and delayed read completion.
-Process tests cover oversized cache entries, follower catch-up, slow reads, and read failure.
-Unit tests cover stale reads after overwrite, compaction, or snapshot replacement.
-Read histories must contain every write acknowledged before each read began.
-
-The phase 1 tests cover:
-
-- Commit moving ahead of apply while heartbeat and status requests continue.
-- Early Put success requires a durable quorum and the result for the entire preceding prefix.
-- Recovery after process death with a committed but unapplied backlog.
-- Snapshot installation followed by later entries, without index regression.
-- Bounded local query queues and proposal rejection under sustained lag.
-- Worker failure, shutdown, and local checkpoint overlap.
-- Existing differential, upstream, fault, Jepsen, fuzz, and deterministic schedule tests.
-
-Later fault coverage must include slow and failed object writes, disk exhaustion, corruption,
-interrupted installation and clock changes. Mixed binary versions are outside the current contract.
-DST should control apply completion and lease time before it claims full time determinism.
-Current DST controls log job execution and completion delivery through the real storage executor.
-It does not simulate partial sector writes, operating-system scheduling, or SlateDB background work.
-
-## Implementation and evidence
-
-- [Node and Raft integration](../src/node.rs)
-- [Apply worker and bounded jobs](../src/node/apply.rs)
-- [Log I/O worker](../src/node/log.rs)
-- [Bounded log pools and asynchronous fetch](../src/node/cache.rs)
-- [ReadIndex request lifecycle](../src/node/read.rs)
-- [Persistent Raft storage](../src/storage.rs)
-- [State machine and snapshots](../src/state.rs)
-- [MVCC](../src/mvcc.rs), [Watch](../src/watch.rs), and [Lease](../src/lease.rs)
-- [Compatibility results](../COMPATIBILITY.md)
-- [Test commands](../tests/README.md) and [upstream coverage audit](../tests/upstream/README.md)
-
-Update this document when an ownership boundary, recovery rule, or roadmap phase changes.
-
-## Linux CPU work
-
-ReadIndex batches reduce quorum messages without reusing a proof for later requests.
-Local read tracking uses integer identifiers. Each quorum proof adds the process nonce once.
-The read executor groups up to 16 adjacent point queries without a batching timer.
-Read completions omit unchanged member, Auth, and Lease metadata.
-Maintenance completions retain metadata because they can advance the durable apply index.
-The gRPC KV response path uses typed values through apply and the Raft owner.
-Point reads avoid building an unused mutation plan. They retain MVCC and permission checks.
-The Raft owner publishes the current leader ID to the gRPC service.
-A follower can route an ordinary Put directly to that leader.
-The receiving member checks leadership. A forwarded request makes at most one peer RPC.
-Forwarded KV writes wait for local revision progress without another quorum round.
-Apply encodes each ordinary Put value once. The current and history rows share those bytes.
-The hash row stores their CRC and length. The Watch journal omits the value and names the history
-version.
-It adds each row to the storage batch and updates quota before it evaluates the next Put.
-The key index supplies the old create revision, version, and row length of an ordinary Put.
-Apply reads the old current row only when the request asks for `prev_kv`.
-Append-only MVCC, Watch, and hash records skip quota lookups for keys absent before the batch.
-Other mutations still read prior values. Final mutations determine the byte counter.
-
-A Raft snapshot holds only a descriptor of the base checkpoint. The checkpoint job reads the
-membership of the base for its ConfState. It scans no rows.
-A native backup streams a pinned view. Its cost grows with the live rows and retained history.
-
-See the [benchmark guide](benchmarks.md) for Linux CPU sampling and comparison controls.
+See the [roadmap](../ROADMAP.md) for planned work and the [test guide](../tests/README.md) for
+coverage. See the [benchmark guide](benchmarks.md) for Linux CPU sampling.

@@ -4,10 +4,11 @@ The baseline is etcd v3.6.5 at `a0614505aff9b8ff469e9c59c2d979a5936d13f4`.
 This matches the existing client and reference server. It is not the latest etcd release.
 The Jepsen etcd source pin is `b47cc401f27bfb7c28afd9ac088b5f0dca4501b8`.
 
-[etcd-inventory.json](etcd-inventory.json) indexes all 1,771 top-level test functions at this pin.
-It includes fuzz tests, benchmarks, examples, and `TestMain` entry points. It excludes subtests.
-Each entry has its source file, line, family, and integration status.
-The index is an audit record. It does not mean that 1,771 tests passed against this service.
+[etcd-inventory.json](etcd-inventory.json) counts all 1,771 top-level test functions at this pin,
+by family and by integration status. It includes fuzz tests, benchmarks, examples, and `TestMain`
+entry points. It excludes subtests. The runners list the functions from the pinned checkout, and
+`scripts/test_upstream.py` checks the counts against it.
+The count is an audit record. It does not mean that 1,771 tests passed against this service.
 
 [Run the complete Go suites and official benchmarks](run-suites.md).
 
@@ -41,7 +42,9 @@ The [JWT patch](jwt-fixture.patch) selects temporary RSA keys instead of committ
 
 The adapter runs all imported capability tests. It covers single-voter and three-voter clusters,
 client TLS, and peer TLS. TLS fixtures use fresh certificates and independent client and peer CAs.
-Automatic certificate generation and mixed etcd binary versions are not implemented.
+The adapter gives AutoTLS cases explicit certificates. The upstream `common` process run tests
+the server's own AutoTLS: CI requires its 73 [AutoTLS subtests](autotls-cases.txt) to pass.
+Mixed etcd binary versions are not implemented.
 
 Reports retain all skip records. Parent tests can pass while their children skip.
 Use `leaf_counts` for case counts and `passed` for the complete process outcome.

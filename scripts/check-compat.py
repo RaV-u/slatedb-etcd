@@ -8,10 +8,45 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 
 from reporting import write_report
 from rustfs_fixture import shared_store
+
+
+def package_tests(directory, tags=""):
+    """Return the test names of each package in `directory` that builds with `tags`."""
+    command = ["go", "test", "-mod=readonly", "-list", "."]
+    if tags:
+        command += ["-tags", tags]
+    output = subprocess.check_output(command + ["./..."], cwd=directory, text=True)
+    packages, names = {}, set()
+    for line in output.splitlines():
+        if re.fullmatch(r"(?:Test|Fuzz|Benchmark|Example)\w*", line):
+            names.add(line)
+        elif line.startswith(("ok ", "? ")):
+            packages[line.split()[1]] = names
+            names = set()
+    return packages
+
+
+def untagged_skip(directory, tags):
+    """Return a -skip expression for the tests that also build without `tags`.
+
+    `go test -skip` matches names in every package. A name that builds without tags in one
+    package and only with tags in another would skip the tagged test too, so it is an error.
+    """
+    untagged, tagged = package_tests(directory), package_tests(directory, tags)
+    names = set().union(*untagged.values())
+    if not names:
+        raise SystemExit(f"No untagged tests found in {directory}")
+    collisions = sorted(f"{package}.{name}" for package, tests in tagged.items()
+                        for name in tests & names - untagged.get(package, set()))
+    if collisions:
+        raise SystemExit("A tagged test shares its name with an untagged test of another "
+                         "package, so --tagged-only would skip it: " + ", ".join(collisions))
+    return "^(" + "|".join(sorted(names)) + ")$"
 
 
 def main():
@@ -21,16 +56,23 @@ def main():
     parser.add_argument("--output", type=Path, default=root / "results/etcd-compatibility.json")
     parser.add_argument("--tags", default="", help="Go build tags, such as upstream or robustness")
     parser.add_argument("--run", default="", help="Go test name expression")
+    parser.add_argument("--tagged-only", action="store_true",
+                        help="Skip the tests that also build without --tags; a run without tags "
+                             "covers them")
     parser.add_argument("--all-capabilities", action="store_true")
     parser.add_argument("--suite", choices=["compat", "downstream"], default="compat")
     parser.add_argument("--deployment", default="three local service processes; one embedded reference etcd")
     args = parser.parse_args()
+    if args.tagged_only and not args.tags:
+        parser.error("--tagged-only requires --tags")
     binary = args.binary.resolve()
     command = ["go", "test", "-mod=readonly", "-json", "-count=1", "-timeout=30m"]
     if args.tags:
         command += ["-tags", args.tags]
     if args.run:
         command += ["-run", args.run]
+    if args.tagged_only:
+        command += ["-skip", untagged_skip(root / "tests" / args.suite, args.tags)]
     command += ["./..."]
     log = root / "tmp/test-results" / (args.output.stem + ".jsonl")
     log.parent.mkdir(parents=True, exist_ok=True)
@@ -53,8 +95,7 @@ def main():
         report["object_store"] = store
         process = subprocess.Popen(
             command, cwd=root / "tests" / args.suite,
-            env=dict(os.environ, SLATEDB_ETCD_BINARY=str(binary),
-                     SLATEDB_UPSTREAM_ALL="1" if args.all_capabilities else "0"),
+            env=dict(os.environ, SLATEDB_ETCD_BINARY=str(binary)),
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
         output = []

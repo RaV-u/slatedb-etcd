@@ -148,6 +148,8 @@ python3 scripts/check-compat.py --tags upstream --all-capabilities \
   --output results/etcd-all-capabilities.json
 ```
 
+This command also runs the tests that build without tags. Add `--tagged-only` to skip them, as CI
+does, because the default profile already runs them.
 The adapter runs single-voter, three-voter, client TLS, and peer TLS configurations.
 Both profile commands now run all imported capability tests without capability skips.
 The three upstream Maintenance TODO helpers have local implementations.

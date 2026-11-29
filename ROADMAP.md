@@ -2,7 +2,7 @@
 
 This list gives the direction of the project. It is not a schedule.
 Each item links to an issue when one exists. Comment on the issue before you start large work.
-The [architecture](docs/architecture.md#roadmap-and-exit-criteria) gives the exit criteria.
+The [architecture](docs/architecture.md#limits) lists the current limits.
 
 ## Now: easy to try and to trust
 
