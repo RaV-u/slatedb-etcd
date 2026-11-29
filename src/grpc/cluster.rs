@@ -29,17 +29,10 @@ impl Service {
             ))
             .await
             .map_err(|_| Status::unavailable("etcdserver: node unavailable"))?;
-        let reply = tokio::time::timeout(Duration::from_secs(10), rx)
-            .await
-            .map_err(|_| Status::deadline_exceeded("etcdserver: membership request timed out"))?
-            .map_err(|_| Status::unavailable("etcdserver: node unavailable"))?;
-        let response = match reply {
-            Ok(value) => {
-                let outcome: Outcome<Value> =
-                    serde_json::from_value(value).map_err(|e| Status::internal(e.to_string()))?;
-                serde_json::from_value(outcome.result.map_err(|e| e.status())?)
-                    .map_err(|e| Status::internal(e.to_string()))?
-            }
+        let timed_out = "etcdserver: membership request timed out";
+        let response = match wait_reply(rx, Duration::from_secs(10), timed_out).await? {
+            Ok(value) => serde_json::from_value(decode::<Value>(value)?)
+                .map_err(|e| Status::internal(e.to_string()))?,
             Err(error) if error.error == "not leader" && !forwarded => {
                 self.forward_unary(error.leader_id, path, request.into_inner(), &credentials)
                     .await?

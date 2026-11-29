@@ -18,23 +18,12 @@ impl Service {
         credentials: crate::auth::Credentials,
     ) -> Result<LeaseReply, Status> {
         let (tx, rx) = oneshot::channel();
-        self.events
-            .try_send(Event::Authenticated(
-                credentials.clone(),
-                Box::new(Event::Lease(command.clone(), tx)),
-            ))
-            .map_err(|_| Status::unavailable("etcdserver: too many requests"))?;
-        let reply = tokio::time::timeout(Duration::from_secs(10), rx)
-            .await
-            .map_err(|_| {
-                Status::deadline_exceeded("etcdserver: request timed out; outcome unknown")
-            })?
-            .map_err(|_| Status::unavailable("etcdserver: node unavailable"))?;
-        let mut response = match reply {
-            Ok(value) => serde_json::from_value::<Outcome<LeaseReply>>(value)
-                .map_err(|e| Status::internal(e.to_string()))?
-                .result
-                .map_err(|e| e.status())?,
+        self.submit(Event::Authenticated(
+            credentials.clone(),
+            Box::new(Event::Lease(command.clone(), tx)),
+        ))?;
+        let mut response = match wait_reply(rx, Duration::from_secs(10), TIMED_OUT).await? {
+            Ok(value) => decode::<LeaseReply>(value)?,
             Err(error) if error.error == "not leader" && !forwarded => {
                 self.forward_lease(error.leader_id, command, &credentials)
                     .await?
@@ -119,14 +108,31 @@ impl Service {
         credentials: &crate::auth::Credentials,
     ) -> Result<oneshot::Receiver<KeepAliveReply>, Status> {
         let (tx, rx) = oneshot::channel();
-        self.events
-            .try_send(Event::KeepAlive {
-                id,
-                credentials: credentials.clone(),
-                response: tx,
-            })
-            .map_err(|_| Status::unavailable("etcdserver: too many requests"))?;
+        self.submit(Event::KeepAlive {
+            id,
+            credentials: credentials.clone(),
+            response: tx,
+        })?;
         Ok(rx)
+    }
+}
+
+impl Service {
+    /// Run one lease request. `command` makes the lease command, and `response` takes the typed
+    /// response out of the reply.
+    async fn lease_call<T, R>(
+        &self,
+        request: Request<T>,
+        command: impl FnOnce(T) -> LeaseCommand,
+        response: fn(LeaseReply) -> Option<R>,
+    ) -> Result<Response<R>, Status> {
+        let credentials = credentials(&request);
+        let forwarded = is_forwarded(&request);
+        let command = command(request.into_inner());
+        let reply = self.execute_lease(command, forwarded, credentials).await?;
+        response(reply)
+            .map(Response::new)
+            .ok_or_else(|| Status::internal("unexpected lease response"))
     }
 }
 
@@ -136,81 +142,54 @@ impl Lease for Service {
         &self,
         request: Request<LeaseGrantRequest>,
     ) -> Result<Response<LeaseGrantResponse>, Status> {
-        let credentials = credentials(&request);
-        let forwarded = is_forwarded(&request);
-        let r = request.into_inner();
-        match self
-            .execute_lease(
-                LeaseCommand::Grant {
-                    id: r.id,
-                    ttl: r.ttl,
-                },
-                forwarded,
-                credentials,
-            )
-            .await?
-        {
-            LeaseReply::Grant(response) => Ok(Response::new(response)),
-            _ => Err(Status::internal("unexpected lease response")),
-        }
+        let command = |r: LeaseGrantRequest| LeaseCommand::Grant {
+            id: r.id,
+            ttl: r.ttl,
+        };
+        self.lease_call(request, command, |reply| match reply {
+            LeaseReply::Grant(response) => Some(response),
+            _ => None,
+        })
+        .await
     }
     async fn lease_revoke(
         &self,
         request: Request<LeaseRevokeRequest>,
     ) -> Result<Response<LeaseRevokeResponse>, Status> {
-        let credentials = credentials(&request);
-        let forwarded = is_forwarded(&request);
-        match self
-            .execute_lease(
-                LeaseCommand::Revoke {
-                    id: request.into_inner().id,
-                },
-                forwarded,
-                credentials,
-            )
-            .await?
-        {
-            LeaseReply::Revoke(response) => Ok(Response::new(response)),
-            _ => Err(Status::internal("unexpected lease response")),
-        }
+        let command = |r: LeaseRevokeRequest| LeaseCommand::Revoke { id: r.id };
+        self.lease_call(request, command, |reply| match reply {
+            LeaseReply::Revoke(response) => Some(response),
+            _ => None,
+        })
+        .await
     }
     async fn lease_time_to_live(
         &self,
         request: Request<LeaseTimeToLiveRequest>,
     ) -> Result<Response<LeaseTimeToLiveResponse>, Status> {
-        let credentials = credentials(&request);
-        let forwarded = is_forwarded(&request);
-        let r = request.into_inner();
-        match self
-            .execute_lease(
-                LeaseCommand::TimeToLive {
-                    id: r.id,
-                    keys: r.keys,
-                },
-                forwarded,
-                credentials,
-            )
-            .await?
-        {
-            LeaseReply::TimeToLive(response) => Ok(Response::new(response)),
-            _ => Err(Status::internal("unexpected lease response")),
-        }
+        let command = |r: LeaseTimeToLiveRequest| LeaseCommand::TimeToLive {
+            id: r.id,
+            keys: r.keys,
+        };
+        self.lease_call(request, command, |reply| match reply {
+            LeaseReply::TimeToLive(response) => Some(response),
+            _ => None,
+        })
+        .await
     }
     async fn lease_leases(
         &self,
         request: Request<LeaseLeasesRequest>,
     ) -> Result<Response<LeaseLeasesResponse>, Status> {
-        match self
-            .execute_lease(
-                LeaseCommand::List,
-                is_forwarded(&request),
-                credentials(&request),
-            )
-            .await?
-        {
-            LeaseReply::List(response) => Ok(Response::new(response)),
-            _ => Err(Status::internal("unexpected lease response")),
-        }
+        self.lease_call(
+            request,
+            |_| LeaseCommand::List,
+            |reply| match reply {
+                LeaseReply::List(response) => Some(response),
+                _ => None,
+            },
+        )
+        .await
     }
     type LeaseKeepAliveStream = KeepAliveStream;
     async fn lease_keep_alive(
@@ -330,9 +309,7 @@ impl Stream for KeepAliveStream {
                         Poll::Ready(reply) => reply,
                         Poll::Pending => {
                             ready!(this.timeout.as_mut().poll(cx));
-                            return this.finish(Err(Status::deadline_exceeded(
-                                "etcdserver: request timed out; outcome unknown",
-                            )));
+                            return this.finish(Err(Status::deadline_exceeded(TIMED_OUT)));
                         }
                     };
                     let result = match reply {

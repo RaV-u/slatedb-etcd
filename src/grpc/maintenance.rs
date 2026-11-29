@@ -63,13 +63,8 @@ impl Service {
             }
         };
         let response = match value {
-            Ok(value) => {
-                let value = serde_json::from_value::<Outcome<Value>>(value)
-                    .map_err(|e| Status::internal(e.to_string()))?
-                    .result
-                    .map_err(|e| e.status())?;
-                serde_json::from_value(value).map_err(|e| Status::internal(e.to_string()))?
-            }
+            Ok(value) => serde_json::from_value(decode::<Value>(value)?)
+                .map_err(|e| Status::internal(e.to_string()))?,
             Err(error) if error.error == "not leader" && !forwarded => {
                 // The forward gets what is left of the deadline, not a new one.
                 let forward =
