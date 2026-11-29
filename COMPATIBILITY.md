@@ -140,5 +140,6 @@ all of them run against the Rust implementation.
 The [fault map](tests/upstream/fault-mapping.md) accounts for all 41 named gofail hooks at etcd
 v3.6.5.
 Twenty-five native crash boundaries and two TLS client failover cases have real process coverage.
-Selected original Kubernetes storage tests and the CoreDNS etcd plugin run against both backends.
+The CoreDNS etcd plugin and 108 original Kubernetes storage cases run against both backends.
+The storage cases use the etcd3 store and its watch cache, and all pass on the service.
 The [retained remote results](results/remote-storage/README.md) record the new evidence and limits.

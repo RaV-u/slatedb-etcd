@@ -218,6 +218,17 @@ python3 scripts/check-compat.py --tags failpoints --run '^TestFailpointRecovery$
 python3 scripts/check-compat.py --suite downstream --output results/ci/downstream.json
 ```
 
+The downstream suite calls 108 original Kubernetes storage cases from k8s.io/apiserver v0.34.1.
+Fifty-five cases use the etcd3 store, and 53 cases use the watch cache on that store.
+They call all 54 exported test functions of `pkg/storage/testing`.
+Each case runs on three service members and on reference etcd, and all pass on both.
+Most cases share one cluster per backend and delete all keys first.
+Two progress cases share a cluster with a 1 s progress interval.
+Three cases watch from revision 1, so each starts a new cluster.
+The watch cache `WatchFromZero` case is not included, because it changes unexported fields.
+Upstream skips eight `List` subtests for the watch cache on each backend.
+These skips mark the report as not complete.
+
 Do not enable `fault-injection` in a deployment build.
 The test-only file selector can exit a process.
 Test credentials and guest disks are temporary. The drivers do not use existing database volumes.
