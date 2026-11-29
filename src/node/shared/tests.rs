@@ -20,6 +20,28 @@ use crate::state::overlay::Overlay;
 use slatedb::object_store::memory::InMemory;
 use slatedb::object_store::ObjectStore;
 
+/// A single shared-mode member on `faults` that publishes a view every 100 ms.
+pub(in crate::node) fn shared_config(
+    dir: &std::path::Path,
+    faults: &Arc<crate::object::faults::FaultStore>,
+) -> crate::server::ServerConfig {
+    let mut config = crate::server::ServerConfig::single_node(
+        dir,
+        crate::object::Config::Test(faults.clone(), "root".into()),
+    );
+    config.view_max_age = Duration::from_millis(100);
+    config
+}
+
+/// A client channel to `server`.
+pub(in crate::node) async fn channel(server: &crate::server::Server) -> tonic::transport::Channel {
+    tonic::transport::Endpoint::from_shared(server.client_url())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap()
+}
+
 fn batch(seq: u64, rows: &[(&str, &str)]) -> Arc<crate::WriteBatch> {
     let mut batch = crate::WriteBatch::new();
     for (key, value) in rows {

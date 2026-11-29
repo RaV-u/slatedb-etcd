@@ -2,6 +2,7 @@
 //! stays in operation. See `storage_fault`.
 
 use super::*;
+use crate::node::shared::tests::channel;
 use crate::object::faults::{FaultStore, FAIL_SST_GET};
 use crate::proto::etcdserverpb::response_op::Response as Resp;
 use crate::proto::etcdserverpb::{
@@ -53,8 +54,8 @@ async fn flushed_with(
     let body = r#"{"operations":[{"op":"put","key":"d","value":"diagnostic"}]}"#;
     let (code, reply) = http(&server, "POST", "/kv", body).await;
     assert_eq!(code, 200, "{reply}");
-    let channel = connect(&server).await;
-    let mut kv = KvClient::new(channel.clone());
+    let client = channel(&server).await;
+    let mut kv = KvClient::new(client.clone());
     for key in 0..10 {
         kv.put(PutRequest {
             key: format!("k{key}").into_bytes(),
@@ -65,7 +66,7 @@ async fn flushed_with(
         .unwrap();
     }
     // Defragment flushes the memtable and compacts it into SSTs.
-    MaintenanceClient::new(channel)
+    MaintenanceClient::new(client)
         .defragment(DefragmentRequest {})
         .await
         .unwrap();
@@ -74,16 +75,8 @@ async fn flushed_with(
         .await
         .unwrap();
     server.wait_ready(Duration::from_secs(15)).await.unwrap();
-    let kv = KvClient::new(connect(&server).await);
+    let kv = KvClient::new(channel(&server).await);
     (server, kv)
-}
-
-async fn connect(server: &Server) -> Channel {
-    tonic::transport::Endpoint::from_shared(server.client_url())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap()
 }
 
 type Channel = tonic::transport::Channel;
@@ -338,7 +331,7 @@ async fn a_failed_watch_page_runs_again_without_a_gap() {
             ..Default::default()
         })),
     };
-    let mut watch = WatchClient::new(connect(&server).await);
+    let mut watch = WatchClient::new(channel(&server).await);
     let mut stream = watch
         .watch(tokio_stream::iter([create]).chain(tokio_stream::pending()))
         .await
@@ -371,7 +364,7 @@ async fn watch_stream(
     requests: tokio::sync::mpsc::Receiver<crate::proto::etcdserverpb::WatchRequest>,
 ) -> tonic::Streaming<crate::proto::etcdserverpb::WatchResponse> {
     use crate::proto::etcdserverpb::watch_client::WatchClient;
-    WatchClient::new(connect(server).await)
+    WatchClient::new(channel(server).await)
         .watch(tokio_stream::wrappers::ReceiverStream::new(requests))
         .await
         .unwrap()

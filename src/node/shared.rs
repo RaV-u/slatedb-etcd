@@ -1859,4 +1859,4 @@ mod materialize_tests;
 mod record_tests;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
