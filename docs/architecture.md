@@ -133,8 +133,9 @@ This removes a separate SlateDB WAL write from the normal commit path.
 It does not remove local disk writes or the need for a quorum.
 A timeout or leader change can leave a request's result unknown. There is no retry deduplication.
 Diagnostic `/kv` reads enter the Raft log as barriers. The etcd gRPC read path uses ReadIndex.
-The [Raft Engine fork](dependencies.md#raft-engine-fixes) keeps a separate thread cache for each
-open log instance. Its explicit sync reaches the file system even when no new write batch exists.
+Raft Engine comes from upstream commit `32b68d36ca`; see [dependencies](dependencies.md).
+That commit keeps a separate thread cache for each open log instance, and its explicit sync
+reaches the file system even when no new write batch exists.
 
 ## Thread model
 
@@ -715,7 +716,8 @@ The old leader therefore cannot promise a deadline later than the one the next l
 Repeated leader changes can extend a lease's lifetime.
 Loss of quorum delays deletion until a majority can commit it. Clients must not treat TTL as a
 maximum lifetime or use lease expiry alone to fence external writes.
-Lease key lookup and revocation scan current keys. Large leases can delay the apply worker.
+Lease key lookup and revocation read the keys of the lease from the key index, not from a scan.
+Revocation deletes each attached key, so a lease with many keys can delay the apply worker.
 
 ## Authentication and administration
 
@@ -801,7 +803,8 @@ Local JSON benchmarks do not establish remote-store latency or cost.
 
 ## Limits
 
-- Large scans, native backups, and lease metadata copies do not have bounded memory yet.
+- Large scans do not have bounded memory yet. A Lease change that runs while a read view holds
+  the lease table copies the whole table.
 - Remote tests use three local guests, not independent hosts or availability zones.
 - DST controls log job execution and completion through the real storage executor. It does not
   simulate partial sector writes, operating-system scheduling, or SlateDB background work.
