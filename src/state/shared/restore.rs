@@ -1,28 +1,28 @@
 //! Restore a native backup into a new shared cluster with bounded memory.
 //!
-//! The restore runs when a member opens, before it admits clients. Each step can run again, on
-//! the same member or on another member with the same file:
+//! The restore runs when a member opens, before it admits clients. Each step can run again after
+//! a restart of the member with the same file:
 //!
 //! 1. Check. `restore_shared` reads the file once: its digest, its key order, and its row sizes.
 //! 2. Claim. `shared/bootstrap-op.json` names the snapshot digest. Only one bootstrap claims it.
 //! 3. Input. `shared/restore-input.json` records the digest, the row count, the membership row,
-//!    the alarm owner, and the transform rules. Every attempt uses it instead of its own flags.
-//! 4. Lease. One member at a time writes. See `Watch`.
-//! 5. Rows. The writer stores the copied rows in batches. The batch through copied row `n` has
+//!    the alarm owner, the transform rules, and the writer. Every attempt uses it instead of its
+//!    own flags. A create-only put stores it, so the first member to create it is the writer.
+//! 4. Rows. Only the writer opens a SlateDB writer. The other members wait for the marker. The
+//!    writer stores the copied rows in batches. The batch through copied row `n` has
 //!    sequence `n`, and it also stores `PROGRESS`: `n`, the SHA-256 of the file through row `n`,
 //!    and the logical size. A flush follows every `FLUSH_BYTES` or `FLUSH_INTERVAL`.
-//! 6. Completion. One batch at `N = rows + 1` stores the apply marker, the membership row, and
+//! 5. Completion. One batch at `N = rows + 1` stores the apply marker, the membership row, and
 //!    the logical size, and deletes `PROGRESS`. The writer flushes it and reads it back.
-//! 7. Publication. The writer creates the checkpoint `view_name(N)`, then the bootstrap marker.
+//! 6. Publication. The writer creates the checkpoint `view_name(N)`, then the bootstrap marker.
 //!
 //! `next` maps what a member observes to its next step. A restore that stopped continues after
-//! its progress row, once the file prefix has the recorded digest.
+//! its progress row, once the file prefix has the recorded digest. Nothing takes over from a
+//! writer that stopped. The operator starts it again.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
-
-use slatedb::object_store::{ObjectMeta, UpdateVersion};
 
 use super::*;
 use crate::state::backup::{self, Checked, ImageFile};
@@ -35,8 +35,6 @@ mod tests;
 const BOOTSTRAP_OP: &str = "shared/bootstrap-op.json";
 /// The restore input. See the module comment.
 const INPUT: &str = "shared/restore-input.json";
-/// The restore lease. See `Watch`.
-const LEASE: &str = "shared/restore-lease.json";
 /// The restore progress row. Only a restore that has not completed has it. Backups, hashes,
 /// and the logical size leave it out.
 pub(crate) const PROGRESS: &[u8] = b"meta/restore-progress";
@@ -62,20 +60,13 @@ const FLUSH_BYTES: usize = if cfg!(test) {
 };
 /// The longest time between flushes.
 const FLUSH_INTERVAL: Duration = Duration::from_secs(10);
-/// The owner renews the lease this often, and only after progress.
-const RENEW: Duration = if cfg!(test) {
-    Duration::from_millis(100)
-} else {
-    Duration::from_secs(10)
-};
-/// A lease that stays unchanged this long is stale. Another restore can then take it, and an
-/// ordinary start stops waiting.
-const STALE: Duration = if cfg!(test) {
+/// A joining member waits this long for the initial members to claim the bootstrap.
+const JOIN_WAIT: Duration = if cfg!(test) {
     Duration::from_millis(1500)
 } else {
     Duration::from_secs(60)
 };
-/// The interval of the lease and marker reads while a member waits.
+/// The interval of the marker reads while a member waits.
 const POLL: Duration = if cfg!(test) {
     Duration::from_millis(50)
 } else {
@@ -103,7 +94,6 @@ pub struct Restore {
     input: Input,
     /// The file size, for the progress log.
     bytes: u64,
-    member: u64,
     #[cfg(test)]
     pub(crate) hooks: Arc<Hooks>,
 }
@@ -127,12 +117,12 @@ impl Restore {
                 .context("restore member is missing")?,
             auth_tokens: DROP_TOKENS.to_owned(),
             transform: TRANSFORM,
+            writer: member,
         };
         Ok(Self {
             bytes: std::fs::metadata(&checked.path)?.len(),
             path: checked.path,
             input,
-            member,
             #[cfg(test)]
             hooks: Arc::default(),
         })
@@ -174,14 +164,8 @@ pub(crate) struct Hooks {
     pub stop: std::sync::Mutex<Option<Stop>>,
     /// Pause before the writer opens: (reached, resume).
     pub before_open: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
-    /// Hold each batch read while this is true.
-    pub stall_reads: std::sync::atomic::AtomicBool,
-    /// The time that a resume takes for each row it hashes again.
-    pub rehash_delay: Duration,
     /// The time that each write batch takes.
     pub batch_delay: Duration,
-    /// The largest file read of the write pass, and the wait before each read.
-    pub read_throttle: Option<(usize, Duration)>,
     /// The progress ordinal of the last write start of this restore.
     pub started_after: std::sync::Mutex<Option<u64>>,
 }
@@ -235,6 +219,8 @@ pub(super) struct Input {
     /// The restore drops the auth tokens of the snapshot.
     auth_tokens: String,
     transform: u32,
+    /// The member that writes the rows. It is the member that created the input.
+    writer: u64,
 }
 
 impl Input {
@@ -242,8 +228,8 @@ impl Input {
         self.rows + 1
     }
 
-    /// Return true when this member can continue a restore with input `stored`. The members and
-    /// the alarm owner come from `stored`.
+    /// Return true when this member can continue a restore with input `stored`. The members,
+    /// the alarm owner, and the writer come from `stored`.
     fn matches(&self, stored: &Input) -> bool {
         self.digest == stored.digest
             && self.rows == stored.rows
@@ -275,29 +261,7 @@ impl Progress {
     }
 }
 
-/// The lease of the member that writes, `LEASE`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct LeaseBody {
-    member: u64,
-    /// One take of the lease. Ownership checks compare it.
-    attempt: uuid::Uuid,
-    /// The renewals of this attempt. An S3 ETag can derive from the content, so each renewal
-    /// changes the content.
-    counter: u64,
-}
-
-/// What a member observed about the lease.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Lease {
-    /// The lease names the attempt of this member.
-    Ours,
-    /// Another attempt holds the lease. It is stale after `STALE` without a change.
-    Other { stale: bool },
-    /// No lease exists. For an ordinary start it is stale after `STALE`.
-    Absent { stale: bool },
-}
-
-/// The stored rows, as the lease owner reads them through its writer.
+/// The stored rows, as the writer reads them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Rows {
     Empty,
@@ -317,7 +281,6 @@ pub(super) struct Facts {
     /// The shared database has a manifest.
     stored: bool,
     input: Option<Input>,
-    lease: Lease,
     /// The checkpoint `view_name(N)` and the index of its base.
     checkpoint: Option<(uuid::Uuid, u64)>,
     /// The stored rows, after this member opened the writer.
@@ -332,7 +295,6 @@ impl Facts {
             claim: None,
             stored: false,
             input: None,
-            lease: Lease::Absent { stale: false },
             checkpoint: None,
             rows: None,
         }
@@ -349,11 +311,8 @@ pub(super) enum Step {
     /// Claim the bootstrap: the restore of this snapshot, or an empty start.
     Claim,
     CreateInput,
-    TakeLease,
-    /// Another member restores, or the lease owner has not yet opened the writer.
+    /// Wait for the marker. Another member writes the rows, or the member has no snapshot.
     Wait,
-    /// An ordinary start found a restore without progress for `STALE`.
-    Pending,
     OpenWriter,
     /// Write the rows after the progress row, if any, then the completion batch.
     Write(Option<Progress>),
@@ -387,7 +346,7 @@ pub(super) fn next(facts: &Facts, ours: Option<&Input>) -> Step {
             // The input comes before the writer opens.
             Some(_) if facts.stored => Step::FreshPrefix,
             Some(_) => Step::CreateInput,
-            None => waiting(facts.lease),
+            None => Step::Wait,
         };
     };
     if input.digest != *digest || ours.is_some_and(|ours| !ours.matches(input)) {
@@ -401,13 +360,9 @@ pub(super) fn next(facts: &Facts, ours: Option<&Input>) -> Step {
             Step::FreshPrefix
         };
     }
-    if ours.is_none() {
-        return waiting(facts.lease);
-    }
-    match facts.lease {
-        Lease::Ours => {}
-        Lease::Other { stale: false } => return Step::Wait,
-        Lease::Other { stale: true } | Lease::Absent { .. } => return Step::TakeLease,
+    // Only the writer of the input writes rows. The other members wait for its marker.
+    if ours.is_none_or(|ours| ours.writer != input.writer) {
+        return Step::Wait;
     }
     match &facts.rows {
         None => Step::OpenWriter,
@@ -420,29 +375,20 @@ pub(super) fn next(facts: &Facts, ours: Option<&Input>) -> Step {
     }
 }
 
-/// The step of an ordinary start while a restore is pending.
-fn waiting(lease: Lease) -> Step {
-    match lease {
-        Lease::Other { stale: true } | Lease::Absent { stale: true } => Step::Pending,
-        _ => Step::Wait,
-    }
-}
-
-/// Read the JSON object `name` under the cluster root, with its metadata.
+/// Read the JSON object `name` under the cluster root.
 async fn get_json<T: serde::de::DeserializeOwned>(
     source: &Source,
     name: &str,
-) -> Result<Option<(T, ObjectMeta)>> {
+) -> Result<Option<T>> {
     match source
         .store
         .get(&Path::from(join(&source.root, name)))
         .await
     {
         Ok(result) => {
-            let meta = result.meta.clone();
             let value = serde_json::from_slice(&result.bytes().await?)
                 .map_err(|error| crate::state::stored(format!("invalid {name}: {error}")))?;
-            Ok(Some((value, meta)))
+            Ok(Some(value))
         }
         Err(slatedb::object_store::Error::NotFound { .. }) => Ok(None),
         Err(error) => Err(error.into()),
@@ -464,7 +410,7 @@ async fn create_json(source: &Source, name: &str, value: &impl Serialize) -> Res
 }
 
 pub(super) async fn bootstrap_op(source: &Source) -> Result<Option<BootstrapOp>> {
-    Ok(get_json(source, BOOTSTRAP_OP).await?.map(|(op, _)| op))
+    get_json(source, BOOTSTRAP_OP).await
 }
 
 /// Claim `op` as the bootstrap operation, or return the operation that another member claimed.
@@ -475,208 +421,19 @@ pub(crate) async fn claim_bootstrap(source: &Source, op: &BootstrapOp) -> Result
         .context("the bootstrap claim disappeared")
 }
 
-/// The lease as one member sees it. The owner renews it after progress, and a contender takes
-/// it after `STALE` without a change. Both write with a conditional update, so one wins.
-///
-/// The owner renews only after it hashed file bytes or made rows durable. A read or a flush
-/// that hangs stops the renewals, so another member takes over. Its writer then fences the
-/// hung one. The staleness uses the monotonic clock of the observer, so clock skew between
-/// members does not matter.
-struct Watch {
-    member: u64,
-    /// The lease of this member while it holds it, with its object version.
-    held: Option<(LeaseBody, UpdateVersion)>,
-    /// The last lease that this member read, when it first saw it, and its version.
-    seen: Option<(Option<LeaseBody>, Instant)>,
-    version: Option<UpdateVersion>,
-}
-
-fn version(meta: &ObjectMeta) -> UpdateVersion {
-    UpdateVersion {
-        e_tag: meta.e_tag.clone(),
-        version: meta.version.clone(),
-    }
-}
-
-/// A conditional put that lost to another one.
-fn lost_race(error: &slatedb::object_store::Error) -> bool {
-    matches!(
-        error,
-        slatedb::object_store::Error::AlreadyExists { .. }
-            | slatedb::object_store::Error::Precondition { .. }
-    )
-}
-
-impl Watch {
-    fn new(member: u64) -> Self {
-        Self {
-            member,
-            held: None,
-            seen: None,
-            version: None,
-        }
-    }
-
-    fn path(source: &Source) -> Path {
-        Path::from(join(&source.root, LEASE))
-    }
-
-    async fn observe(&mut self, source: &Source) -> Result<Lease> {
-        let found = get_json::<LeaseBody>(source, LEASE).await?;
-        self.version = found.as_ref().map(|(_, meta)| version(meta));
-        let body = found.map(|(body, _)| body);
-        let now = Instant::now();
-        let since = match &self.seen {
-            Some((seen, since)) if *seen == body => *since,
-            _ => now,
-        };
-        let stale = now.duration_since(since) >= STALE;
-        let ours = match (&body, &self.held) {
-            (Some(body), Some((held, _))) => body.attempt == held.attempt,
-            _ => false,
-        };
-        let lease = match &body {
-            Some(_) if ours => Lease::Ours,
-            Some(_) => Lease::Other { stale },
-            None => Lease::Absent { stale },
-        };
-        if !ours {
-            self.held = None;
-        }
-        self.seen = Some((body, since));
-        Ok(lease)
-    }
-
-    /// Take the lease that `observe` saw. Return false when another member changed it first.
-    async fn take(&mut self, source: &Source) -> Result<bool> {
-        let body = LeaseBody {
-            member: self.member,
-            attempt: uuid::Uuid::new_v4(),
-            counter: 0,
-        };
-        let mode = match &self.version {
-            Some(version) => PutMode::Update(version.clone()),
-            None => PutMode::Create,
-        };
-        let data = serde_json::to_vec(&body)?;
-        match source
-            .store
-            .put_opts(&Self::path(source), data.into(), mode.into())
-            .await
-        {
-            Ok(result) => {
-                tracing::info!(attempt = %body.attempt, "took the snapshot restore lease");
-                let version = UpdateVersion {
-                    e_tag: result.e_tag,
-                    version: result.version,
-                };
-                self.held = Some((body, version));
-                Ok(true)
-            }
-            Err(error) if lost_race(&error) => Ok(false),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    /// Renew the held lease. Fail with `held` cleared when another member took it.
-    async fn renew(&mut self, source: &Source) -> Result<()> {
-        let (held, current) = self.held.as_ref().context("no restore lease")?;
-        let body = LeaseBody {
-            counter: held.counter + 1,
-            ..held.clone()
-        };
-        let data = serde_json::to_vec(&body)?;
-        let mode = PutMode::Update(current.clone());
-        let error = match source
-            .store
-            .put_opts(&Self::path(source), data.into(), mode.into())
-            .await
-        {
-            Ok(result) => {
-                let version = UpdateVersion {
-                    e_tag: result.e_tag,
-                    version: result.version,
-                };
-                self.held = Some((body, version));
-                return Ok(());
-            }
-            Err(error) => error,
-        };
-        if !lost_race(&error) {
-            return Err(error.into());
-        }
-        // A put can succeed with a lost reply, so compare the fields.
-        match get_json::<LeaseBody>(source, LEASE).await? {
-            Some((found, meta)) if found == body => {
-                self.held = Some((body, version(&meta)));
-                Ok(())
-            }
-            _ => {
-                self.held = None;
-                bail!("another member took the snapshot restore lease")
-            }
-        }
-    }
-
-    /// Fail with `held` cleared unless the lease still names the held attempt.
-    async fn check(&mut self, source: &Source) -> Result<()> {
-        let (held, _) = self.held.as_ref().context("no restore lease")?;
-        let found = get_json::<LeaseBody>(source, LEASE).await?;
-        if found.is_some_and(|(body, _)| body.attempt == held.attempt) {
-            return Ok(());
-        }
-        self.held = None;
-        bail!("another member took the snapshot restore lease")
-    }
-
-    /// Every `RENEW`, renew the lease after progress, or check it without progress. Return only
-    /// when the lease is lost.
-    async fn keep(&mut self, source: &Source, advance: &Advance) -> anyhow::Error {
-        let mut last = advance.total();
-        loop {
-            tokio::time::sleep(RENEW).await;
-            let now = advance.total();
-            let result = if now == last {
-                self.check(source).await
-            } else {
-                self.renew(source).await.map(|()| last = now)
-            };
-            match result {
-                Ok(()) => {}
-                Err(error) if self.held.is_none() => return error,
-                Err(error) => tracing::warn!(%error, "cannot renew the restore lease; retry"),
-            }
-        }
-    }
-}
-
-/// The progress of a lease owner: the file bytes that it hashed, and its flushes.
-#[derive(Default)]
-struct Advance {
-    hashed: Arc<AtomicU64>,
-    flushes: AtomicU64,
-}
-
-impl Advance {
-    fn total(&self) -> u64 {
-        self.hashed.load(Ordering::Relaxed) + self.flushes.load(Ordering::Relaxed)
-    }
-}
-
 /// Read the bootstrap marker alone: `None` without a marker, else the digest that it records.
 async fn marker(source: &Source) -> Result<Option<Option<String>>> {
     let marker = get_json::<serde_json::Value>(source, BOOTSTRAP).await?;
-    Ok(marker.map(|(marker, _)| marker["restore"].as_str().map(str::to_owned)))
+    Ok(marker.map(|marker| marker["restore"].as_str().map(str::to_owned)))
 }
 
-/// Read the facts. `writer` is the open writer of the lease owner.
+/// Read the facts. `writer` is the open writer of the restore.
 ///
 /// The bootstrap marker decides the outcome alone. With a marker, the function reads nothing
 /// else: a restart then needs neither the restore objects nor the restore checkpoint.
 async fn observe(
     source: &Source,
     admin: &slatedb::admin::Admin,
-    watch: &mut Watch,
     writer: Option<&Db>,
 ) -> Result<Facts> {
     if let Some(digest) = marker(source).await? {
@@ -684,8 +441,7 @@ async fn observe(
     }
     let claim = bootstrap_op(source).await?;
     let stored = admin.read_manifest(None).await?.is_some();
-    let input: Option<Input> = get_json(source, INPUT).await?.map(|(input, _)| input);
-    let lease = watch.observe(source).await?;
+    let input: Option<Input> = get_json(source, INPUT).await?;
     let mut checkpoint = None;
     if let Some(input) = &input {
         let name = view_name(input.index());
@@ -708,7 +464,6 @@ async fn observe(
         claim,
         stored,
         input,
-        lease,
         checkpoint,
         rows,
     })
@@ -742,11 +497,12 @@ impl Every {
 
 /// Restore `restore` into the new shared state of `source`, or check that it is restored.
 ///
-/// A restore into a cluster that an ordinary start or another snapshot created fails. Members
-/// with the same file wait while one of them holds the lease. A member takes over a lease that
-/// stays unchanged for `STALE` and continues the restore. To abandon a partial restore, follow
-/// "Abandon a partial restore" in `docs/shared-state-guide.md`. It keeps `shared/owner.json`,
-/// because the member directories recorded its store ID.
+/// A restore into a cluster that an ordinary start or another snapshot created fails. Only the
+/// writer of the input writes rows. The other members with the same file wait for its marker,
+/// also after the writer stopped. A restart of the writer with the same file continues the
+/// restore. To abandon a partial restore, follow "Abandon a partial restore" in
+/// `docs/shared-state-guide.md`. It keeps `shared/owner.json`, because the member directories
+/// recorded its store ID.
 pub(crate) async fn seed(
     source: &Source,
     admin: &slatedb::admin::Admin,
@@ -755,10 +511,9 @@ pub(crate) async fn seed(
     let ours = BootstrapOp::Restore {
         snapshot: restore.input.digest.clone(),
     };
-    let mut watch = Watch::new(restore.member);
     let mut log = Every(None);
     loop {
-        let facts = observe(source, admin, &mut watch, None).await?;
+        let facts = observe(source, admin, None).await?;
         match next(&facts, Some(&restore.input)) {
             Step::Done => return Ok(()),
             Step::FreshPrefix => bail!(FRESH_PREFIX),
@@ -766,14 +521,14 @@ pub(crate) async fn seed(
                 claim_bootstrap(source, &ours).await?;
             }
             Step::CreateInput => create_json(source, INPUT, &restore.input).await?,
-            Step::TakeLease => {
-                if !watch.take(source).await? {
-                    tokio::time::sleep(POLL).await;
-                }
-            }
             Step::Wait => {
                 if log.due() {
-                    tracing::info!("wait for the member that holds the snapshot restore lease");
+                    let writer = facts.input.as_ref().map(|input| input.writer);
+                    tracing::info!(
+                        writer,
+                        "wait for the writer member to complete the snapshot restore; if it \
+                         stopped, start it again with the same --restore-snapshot"
+                    );
                 }
                 tokio::time::sleep(POLL).await;
             }
@@ -783,30 +538,29 @@ pub(crate) async fn seed(
                     .await?
             }
             Step::OpenWriter => {
-                let Err(error) = own(source, admin, restore, &mut watch).await else {
+                let Err(error) = own(source, admin, restore).await else {
                     continue;
                 };
-                // Decide on the facts first. Another member can publish the restore meanwhile:
-                // the marker then decides, also when the obsolete lease cannot be read.
-                let facts = observe(source, admin, &mut watch, None).await?;
+                // Decide on the facts first. An earlier process of this member can publish the
+                // restore meanwhile: the marker then decides, also when the input cannot be read.
+                let facts = observe(source, admin, None).await?;
                 match next(&facts, Some(&restore.input)) {
                     Step::Done => return Ok(()),
                     Step::FreshPrefix => bail!(FRESH_PREFIX),
-                    // A member that lost the lease while its open was in flight can fence the
-                    // owner. The owner then opens again and continues after the durable rows.
-                    _ if facts.lease == Lease::Ours && fenced(&error) => {
-                        tracing::warn!(%error, "a stale restore writer fenced this one; open again")
-                    }
-                    _ if facts.lease == Lease::Ours => {
+                    // A fenced writer never opens again, so two processes do not alternate.
+                    _ if fenced(&error) => {
                         return Err(error.context(
-                            "the restore of this snapshot did not complete; start it again, or \
-                             abandon it as in \"Abandon a partial restore\" in \
-                             docs/shared-state-guide.md: stop every member, keep \
+                            "another process of this member opened the snapshot restore writer",
+                        ))
+                    }
+                    _ => {
+                        return Err(error.context(
+                            "the restore of this snapshot did not complete; start this member \
+                             again with the same file, or abandon it as in \"Abandon a partial \
+                             restore\" in docs/shared-state-guide.md: stop every member, keep \
                              shared/owner.json, and delete the other shared/ objects",
                         ))
                     }
-                    // The writer of a member that took the lease fences this one.
-                    _ => tracing::warn!(%error, "another member took over the snapshot restore"),
                 }
             }
             step => bail!("unexpected snapshot restore step {step:?} without a writer"),
@@ -814,21 +568,15 @@ pub(crate) async fn seed(
     }
 }
 
-/// Open the writer under the lease and run the steps that need it. Return when the restore is
-/// published or the lease is lost.
-async fn own(
-    source: &Source,
-    admin: &slatedb::admin::Admin,
-    restore: &Restore,
-    watch: &mut Watch,
-) -> Result<()> {
+/// Open the writer and run the steps that need it. Return when the restore is published.
+async fn own(source: &Source, admin: &slatedb::admin::Admin, restore: &Restore) -> Result<()> {
     #[cfg(test)]
     if let Some((reached, resume)) = &restore.hooks.before_open {
         reached.notify_one();
         resume.notified().await;
     }
     let db = source.open_writer().await?;
-    let result = write_steps(source, admin, restore, watch, &db).await;
+    let result = write_steps(source, admin, restore, &db).await;
     // A failed step leaves unflushed rows behind, as a crash does.
     let closed = db
         .close_with_options(slatedb::config::CloseOptions { flush_type: None })
@@ -841,23 +589,18 @@ async fn write_steps(
     source: &Source,
     admin: &slatedb::admin::Admin,
     restore: &Restore,
-    watch: &mut Watch,
     db: &Db,
 ) -> Result<()> {
     loop {
-        // The writer fenced any earlier one. Check the lease and the marker again before a
-        // write: a member that paused before its open can find a published restore.
-        let facts = observe(source, admin, watch, Some(db)).await?;
+        // The writer fenced any earlier one. Check the marker again before a write: a process
+        // that paused before its open can find a published restore.
+        let facts = observe(source, admin, Some(db)).await?;
         let step = next(&facts, Some(&restore.input));
         let input = facts.input.as_ref();
         match step {
             Step::Write(from) => {
                 let input = input.context("a restore write needs its input")?;
-                let advance = Advance::default();
-                tokio::select! {
-                    result = write(db, restore, input, from, &advance) => result?,
-                    error = watch.keep(source, &advance) => return Err(error),
-                }
+                write(db, restore, input, from).await?;
             }
             Step::Checkpoint => {
                 let input = input.context("a restore checkpoint needs its input")?;
@@ -886,20 +629,14 @@ async fn write_steps(
                     .await?
             }
             Step::FreshPrefix => bail!(FRESH_PREFIX),
-            Step::Done | Step::Wait | Step::TakeLease => return Ok(()),
+            Step::Done => return Ok(()),
             step => bail!("unexpected snapshot restore step {step:?} with a writer"),
         }
     }
 }
 
 /// Write the copied rows after `from`, then the completion batch.
-async fn write(
-    db: &Db,
-    restore: &Restore,
-    input: &Input,
-    from: Option<Progress>,
-    advance: &Advance,
-) -> Result<()> {
+async fn write(db: &Db, restore: &Restore, input: &Input, from: Option<Progress>) -> Result<()> {
     let started = Instant::now();
     #[cfg(test)]
     {
@@ -907,15 +644,17 @@ async fn write(
     }
     let mut ordinal = from.as_ref().map_or(0, |from| from.ordinal);
     let mut usage = from.as_ref().map_or_else(Default::default, Progress::usage);
+    // The file bytes that this pass read, for the progress logs.
+    let hashed = Arc::new(AtomicU64::new(0));
     let mut reopening = {
-        let (restore, counted) = (restore.clone(), advance.hashed.clone());
+        let (restore, counted) = (restore.clone(), hashed.clone());
         tokio::task::spawn_blocking(move || reopen(&restore, from.as_ref(), counted))
     };
     let image = loop {
         tokio::select! {
             image = &mut reopening => break image??,
             () = tokio::time::sleep(LOG_INTERVAL) => tracing::info!(
-                bytes = advance.hashed.load(Ordering::Relaxed),
+                bytes = hashed.load(Ordering::Relaxed),
                 of_bytes = restore.bytes,
                 "verify the prefix of the partial snapshot restore"
             ),
@@ -924,19 +663,7 @@ async fn write(
     if ordinal > 0 {
         tracing::info!(rows = ordinal, "continue the partial snapshot restore");
     }
-    #[cfg(test)]
-    let hooks = restore.hooks.clone();
-    let read = move |image| {
-        #[cfg(test)]
-        let hooks = hooks.clone();
-        move || {
-            #[cfg(test)]
-            while hooks.stall_reads.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            backup::read_batch(image, BATCH_BYTES)
-        }
-    };
+    let read = |image| move || backup::read_batch(image, BATCH_BYTES);
     let mut next = Some(tokio::task::spawn_blocking(read(image)));
     let mut digest = None;
     let mut unflushed = 0;
@@ -979,7 +706,6 @@ async fn write(
         if unflushed >= FLUSH_BYTES || flushed.elapsed() >= FLUSH_INTERVAL {
             db.flush().await?;
             crate::failpoint::hit("shared-restore-after-flush");
-            advance.flushes.fetch_add(1, Ordering::Relaxed);
             unflushed = 0;
             flushed = Instant::now();
             #[cfg(test)]
@@ -992,7 +718,7 @@ async fn write(
             tracing::info!(
                 rows = ordinal,
                 of = input.rows,
-                bytes = advance.hashed.load(Ordering::Relaxed),
+                bytes = hashed.load(Ordering::Relaxed),
                 of_bytes = restore.bytes,
                 "restore snapshot rows"
             );
@@ -1024,10 +750,6 @@ fn reopen(
 ) -> Result<ImageFile> {
     let mut image = ImageFile::open(&restore.path, not_restored)?;
     image.count_in(counted);
-    #[cfg(test)]
-    if let Some((bytes, delay)) = restore.hooks.read_throttle {
-        image.throttle(bytes, delay);
-    }
     image.header()?;
     let Some(from) = from else {
         return Ok(image);
@@ -1036,8 +758,6 @@ fn reopen(
         image
             .next()?
             .context("the snapshot has fewer rows than the partial restore")?;
-        #[cfg(test)]
-        std::thread::sleep(restore.hooks.rehash_delay);
     }
     // A file that changed after an earlier attempt wrote its rows fails here.
     ensure!(hex::encode(image.prefix()) == from.prefix, FRESH_PREFIX);
@@ -1069,21 +789,19 @@ async fn complete(db: &Db, input: &Input, mut usage: crate::state::Usage) -> Res
 /// clients.
 ///
 /// A bootstrapped cluster needs nothing. Otherwise an ordinary start claims an empty bootstrap. A
-/// `join` start never claims it. It waits up to `STALE` for the initial voters to claim it, and
-/// then fails with a retryable error. A pending restore claim holds either start while the
-/// restore makes progress. Once the restore created its checkpoint, the
-/// start can complete the marker. A restore without progress for `STALE` fails the start, so it
-/// never serves an empty base while a restore claim exists.
+/// `join` start never claims it. It waits up to `JOIN_WAIT` for the initial voters to claim it,
+/// and then fails with a retryable error. A pending restore claim holds either start until the
+/// restore publishes, so it never serves an empty base while a restore claim exists. Once the
+/// restore created its checkpoint, the start can complete the marker.
 pub(super) async fn resolve_bootstrap(
     source: &Source,
     admin: &slatedb::admin::Admin,
     join: bool,
 ) -> Result<()> {
-    let mut watch = Watch::new(0);
     let mut log = Every(None);
     let started = Instant::now();
     loop {
-        let facts = observe(source, admin, &mut watch, None).await?;
+        let facts = observe(source, admin, None).await?;
         let snapshot = match &facts.claim {
             Some(BootstrapOp::Restore { snapshot }) => snapshot.as_str(),
             _ => "",
@@ -1093,7 +811,7 @@ pub(super) async fn resolve_bootstrap(
             // An empty view before the decision could become a restore, so the join waits.
             Step::Claim if join => {
                 ensure!(
-                    started.elapsed() < STALE,
+                    started.elapsed() < JOIN_WAIT,
                     "the cluster has no bootstrap yet; start its initial members, then join again"
                 );
                 if log.due() {
@@ -1111,14 +829,16 @@ pub(super) async fn resolve_bootstrap(
             }
             Step::Wait => {
                 if log.due() {
-                    tracing::info!(%snapshot, "wait for the pending snapshot restore");
+                    let writer = facts.input.as_ref().map(|input| input.writer);
+                    tracing::info!(
+                        %snapshot,
+                        writer,
+                        "wait for the pending snapshot restore; if its writer member stopped, \
+                         start it again with the same --restore-snapshot"
+                    );
                 }
                 tokio::time::sleep(POLL).await;
             }
-            Step::Pending => bail!(
-                "the restore of snapshot {snapshot} into this cluster is pending; start a member \
-                 with the same --restore-snapshot, or use a new cluster prefix"
-            ),
             Step::FreshPrefix => bail!(
                 "the shared state has a checkpoint that is not the restore of snapshot \
                  {snapshot}; use a new cluster prefix"
@@ -1135,7 +855,7 @@ pub(super) async fn mark_base(source: &Source, base: &Base) -> Result<()> {
     let Some(BootstrapOp::Restore { snapshot }) = bootstrap_op(source).await? else {
         return source.mark_bootstrapped_with(checkpoint, None).await;
     };
-    let input: Option<Input> = get_json(source, INPUT).await?.map(|(input, _)| input);
+    let input: Option<Input> = get_json(source, INPUT).await?;
     ensure!(
         input.is_some_and(|input| input.index() == base.applied),
         "checkpoint {checkpoint} at {} is not the restore of snapshot {snapshot}",
