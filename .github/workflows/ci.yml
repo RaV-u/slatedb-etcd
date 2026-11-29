@@ -141,8 +141,7 @@ jobs:
           extended = os.environ["EXTENDED"] == "true"
           with open(os.environ["GITHUB_ENV"], "a") as env:
               dst = ",".join(map(str, range(1, 101))) if extended else "1,2,3"
-              faults = ",".join(map(str, range(1, 17))) if extended else "1,2,3,4"
-              env.write(f"SLATEDB_DST_SEEDS={dst}\nFAULT_SEEDS={faults}\n")
+              env.write(f"SLATEDB_DST_SEEDS={dst}\n")
           PY
       # The members of the integration tests run in shared state mode on this job's RustFS server.
       - uses: ./.github/actions/rustfs
@@ -227,9 +226,10 @@ jobs:
         run: chmod +x target/release/slatedb-etcd target/release/slatedb-etcd-fault
       # Members run in shared state mode on this job's RustFS server.
       - uses: ./.github/actions/rustfs
+      # The service-tests job runs the tests that build without tags. Skip them here.
       - name: Check the imported upstream etcd suites
         run: |
-          python3 scripts/check-compat.py --tags upstream --all-capabilities \
+          python3 scripts/check-compat.py --tags upstream --tagged-only --all-capabilities \
             --output results/ci/etcd-upstream.json
       - name: Save upstream compatibility report
         if: always()
