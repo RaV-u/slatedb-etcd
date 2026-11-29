@@ -82,12 +82,7 @@ async fn read(state: &StateMachine, request: RangeRequest) -> Result<RangeRespon
         request: Some(Op::RequestRange(request)),
     };
     // Pinned views and the live database use different scan paths.
-    let pinned = state
-        .read_view()
-        .unwrap()
-        .read(&request, None)
-        .await
-        .unwrap();
+    let pinned = state.read_view().read(&request, None).await.unwrap();
     let live = state.read_etcd(&request).await.unwrap();
     assert_eq!(
         serde_json::to_value(&pinned).unwrap(),
@@ -480,7 +475,7 @@ async fn peak_read(state: &StateMachine, request: RangeRequest) -> (RangeRespons
     let request = RequestOp {
         request: Some(Op::RequestRange(request)),
     };
-    let view = state.read_view().unwrap();
+    let view = state.read_view();
     PEAK_LIVE.set(0);
     PEAK_MAX.set(0);
     PEAK_TRACKING.set(true);

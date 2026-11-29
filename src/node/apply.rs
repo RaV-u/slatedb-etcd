@@ -53,12 +53,12 @@ impl std::ops::Deref for AppliedState {
 }
 
 impl AppliedState {
-    pub fn new(state: &StateMachine) -> Result<Self> {
-        Ok(Self {
+    pub fn new(state: &StateMachine) -> Self {
+        Self {
             applied: state.applied,
             durable_applied: state.durable_applied,
             members: state.members.clone(),
-            read: state.read_view()?,
+            read: state.read_view(),
             write_batches: state.write_batches,
             usage: state.logical_usage(),
             watch: None,
@@ -72,7 +72,7 @@ impl AppliedState {
             members_row: state.members_row.clone(),
             members_mismatch: state.members_mismatch,
             members_checked: state.members_checked,
-        })
+        }
     }
 }
 
@@ -565,7 +565,7 @@ impl Executor {
         }
         let state = match copy {
             Some(previous_revision) => {
-                let mut state = AppliedState::new(&self.state)?;
+                let mut state = AppliedState::new(&self.state);
                 state.watch = self
                     .state
                     .take_watch_batch(previous_revision)

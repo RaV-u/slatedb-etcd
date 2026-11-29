@@ -211,7 +211,7 @@ async fn a_corrupt_row_fails_coalesced_reads_once() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = StateMachine::open_test(dir.path()).await.unwrap();
     state.write_raw(&[(b"etcd/current/bad", b"\xff\xff")]);
-    let view = state.read_view().unwrap();
+    let view = state.read_view();
     let mut executor = executor::Executor::new(true);
     let before = CORRUPT_READS.get();
     executor.submit(view.clone(), vec![linear(b"bad", 1), linear(b"bad", 2)]);
@@ -288,7 +288,7 @@ async fn a_bad_hash_record_fails_only_hash_kv(key: Vec<u8>, value: Vec<u8>) {
     let Query::Linear(request, ..) = linear(b"good", 1) else {
         unreachable!()
     };
-    let outcome = state.read_view().unwrap().read(&request, None).await;
+    let outcome = state.read_view().read(&request, None).await;
     let Some(Resp::ResponseRange(reply)) = outcome.unwrap().result.unwrap().response else {
         panic!("expected a Range reply");
     };

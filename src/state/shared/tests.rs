@@ -225,7 +225,7 @@ async fn no_op_entries_write_no_batch_after_the_membership_seed() {
     assert_eq!(state.applied, 4);
     assert_eq!((state.write_batches, queue.pushed()), (1, 2));
     // The view at the applied index equals the state of the last batch.
-    let view = state.read_view().unwrap();
+    let view = state.read_view();
     assert_eq!(
         view.state().get(APPLIED).await.unwrap().unwrap().as_ref(),
         2_u64.to_be_bytes()
@@ -324,7 +324,7 @@ async fn bases_switch_monotonically_and_release_covered_segments() {
         .apply_etcd(state.applied + 1, &delete("k0", ""))
         .await
         .unwrap();
-    let before = state.read_view().unwrap();
+    let before = state.read_view();
     let expected = rows(&state, b"etcd/").await;
     let bytes = state.shared.overlay.bytes();
 
@@ -346,7 +346,7 @@ async fn bases_switch_monotonically_and_release_covered_segments() {
     assert!(overlay.bytes() < bytes);
     assert_eq!(rows(&state, b"etcd/").await, expected);
     assert_eq!(
-        source::rows(state.read_view().unwrap().state(), b"etcd/").await,
+        source::rows(state.read_view().state(), b"etcd/").await,
         source::rows(before.state(), b"etcd/").await
     );
     // The view taken before the switch still reads its released segments.
@@ -646,7 +646,7 @@ async fn an_old_view_fails_reads_with_a_retryable_error() {
             ..Default::default()
         })),
     };
-    let view = state.read_view().unwrap();
+    let view = state.read_view();
     assert!(view.read(&get, None).await.unwrap().result.is_ok());
     // An idle view stays usable. Each read starts its own deadline.
     tokio::time::sleep(Duration::from_millis(80)).await;
@@ -788,7 +788,7 @@ fn assert_expired(result: Result<(), slatedb::Error>, started: std::time::Instan
 #[tokio::test]
 async fn the_deadline_bounds_a_slow_base_read() {
     let (state, faults) = slow_base().await;
-    let view = state.read_view().unwrap();
+    let view = state.read_view();
     // Each SST read takes 1 s, far above the 20 ms pin limit. A loaded host still ends the
     // read well below one SST read.
     faults.set_delay(Duration::from_secs(1));
@@ -812,7 +812,7 @@ async fn the_deadline_bounds_a_slow_base_read() {
 #[tokio::test]
 async fn the_deadline_bounds_a_slow_base_seek() {
     let (state, faults) = slow_base().await;
-    let view = state.read_view().unwrap();
+    let view = state.read_view();
     let held = view.read_state();
     let mut scan = held
         .scan_under(b"etcd/history/", &ScanOptions::default())
@@ -839,12 +839,7 @@ async fn value_at(state: &StateMachine, key: &str, revision: i64) -> Option<Stri
             ..Default::default()
         })),
     };
-    let pinned = state
-        .read_view()
-        .unwrap()
-        .read(&request, None)
-        .await
-        .unwrap();
+    let pinned = state.read_view().read(&request, None).await.unwrap();
     let live = state.read_etcd(&request).await.unwrap();
     assert_eq!(
         serde_json::to_value(&pinned).unwrap(),

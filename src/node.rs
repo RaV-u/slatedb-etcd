@@ -489,7 +489,7 @@ impl Node {
                 &options.transport,
             ),
         };
-        let applied = AppliedState::new(&state)?;
+        let applied = AppliedState::new(&state);
         let metrics = std::sync::Arc::new(crate::metrics::Member::new(
             storage.wal_metrics.clone(),
             state.admin.clone(),

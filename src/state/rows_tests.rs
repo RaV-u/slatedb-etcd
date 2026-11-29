@@ -199,7 +199,7 @@ async fn cached_reads_match_uncached_reads() {
             write(&mut cached, &mut Random(state_seed | 1), &mut cached_lease).await;
             write(&mut plain, &mut Random(state_seed | 1), &mut plain_lease).await;
             assert_eq!(cached.applied, plain.applied);
-            views.push((cached.read_view().unwrap(), plain.read_view().unwrap()));
+            views.push((cached.read_view(), plain.read_view()));
             if views.len() > 8 {
                 views.remove(random.next(views.len() as u64) as usize);
             }
@@ -224,7 +224,7 @@ async fn cached_reads_match_uncached_reads() {
             }
         }
         // Every current row of the cached state matches a read without the cache.
-        let (with, without) = (cached.read_view().unwrap(), plain.read_view().unwrap());
+        let (with, without) = (cached.read_view(), plain.read_view());
         for key in KEYS {
             let request = get(key.to_vec(), 0);
             assert_eq!(

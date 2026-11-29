@@ -799,7 +799,7 @@ async fn a_member_that_applies_entries_apart_adopts_a_grouped_checkpoint() {
     assert_eq!(*handles.based.borrow(), 2);
     assert_eq!(handles.queue.len(), 0);
     assert_eq!(apart.view_status().2, 0);
-    let view = apart.read_view().unwrap();
+    let view = apart.read_view();
     let value = view.state().get(b"etcd/current/k").await.unwrap();
     assert!(value.is_some());
     writer.close().await.unwrap();
