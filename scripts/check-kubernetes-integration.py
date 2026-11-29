@@ -6,11 +6,17 @@ names the external etcd. The script starts two three-member clusters: etcd from 
 release binary, and the service on one RustFS server. It builds each test package once, then runs
 it on each backend in turn, so that both backends see the same host load.
 
-Raw `test2json` logs and `summary.json` go to `--work`. The script prints a Markdown table and the
-tests that fail only on the service. Run it on a host with Go, from any directory:
+Raw `test2json` logs and `summary.json` go to `--work`. Each run deletes the cluster data and logs
+of an earlier run in that directory, and starts new clusters. The script prints a Markdown table and
+the tests that fail only on the service. Run it on a host with Go, from any directory:
 
-    python3 scripts/rustfs_fixture.py -- python3 scripts/check-kubernetes-integration.py \
+    python3 scripts/rustfs_fixture.py -- python3 scripts/check-kubernetes-integration.py \\
         --kubernetes ~/src/kubernetes --etcd ~/etcd-v3.6.5-linux-amd64/etcd --work tmp/k8s-it
+
+`--packages` takes package paths and the presets `main` (42 packages), `extra` (11), and `all`.
+The exit status is 0 only for a complete comparison without service-only failures. A comparison is
+incomplete if a package is missing, does not build, or has no usable result on a backend.
+`summary.json` lists these packages under `incomplete`, also after an error.
 """
 
 import argparse
@@ -21,6 +27,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -43,6 +50,22 @@ PACKAGES = [
     "deployment", "replicaset", "daemonset", "statefulset", "job", "pods", "endpointslice",
     "defaulttolerationseconds", "events", "dryrun", "objectmeta", "client", "scheduler",
 ]
+# The second run of results/kubernetes/integration.md added these packages.
+EXTRA = [
+    "auth", "cronjob", "disruption", "evictions", "podgc", "scale", "servicecidr",
+    "replicationcontroller", "ttlcontroller", "service", "endpoints",
+]
+PRESETS = {"main": PACKAGES, "extra": EXTRA, "all": PACKAGES + EXTRA}
+
+
+def expand(value):
+    """Return the packages of a comma-separated list of package paths and presets."""
+    packages = []
+    for item in value.split(","):
+        for package in PRESETS.get(item.strip(), [item.strip()]):
+            if package and package not in packages:
+                packages.append(package)
+    return packages
 
 
 def go_env():
@@ -117,6 +140,9 @@ def table(summary, backends):
     lines = ["| Package | " + " | ".join(f"{b} pass/fail/skip" for b in backends) + " |",
              "| --- |" + " --- |" * len(backends)]
     for package, runs in summary["packages"].items():
+        if "error" in runs:
+            lines.append(f"| {package} | " + " | ".join([runs["error"]] * len(backends)) + " |")
+            continue
         cells = []
         for backend in backends:
             run = runs.get(backend)
@@ -148,6 +174,43 @@ def service_only(summary):
     return rows
 
 
+def incomplete(summary, packages, backends):
+    """Return each package without a usable result on every backend, with the reason."""
+    reasons = {}
+    for package in packages:
+        runs = summary["packages"].get(package)
+        if runs is None or "error" in runs:
+            reasons[package] = runs["error"] if runs else "not run"
+            continue
+        for backend in backends:
+            run = runs.get(backend)
+            if run is None:
+                reason = "not run"
+            elif not run["external"]:
+                reason = "did not use the external backend"
+            elif not run["healthy_after"]:
+                reason = "members unhealthy after the package"
+            elif run["exit_code"] != 0 and not run["top"].get("fail"):
+                # For example a package timeout, a panic, or a leak check of EtcdMain.
+                reason = f"exit {run['exit_code']} without a failed test"
+            else:
+                continue
+            reasons[package] = f"{backend}: {reason}"
+            break
+    return reasons
+
+
+def finish(summary, packages, backends, path):
+    """Add the verdict to the summary and write it. Return True for a passed comparison."""
+    summary["incomplete"] = incomplete(summary, packages, backends)
+    summary["service_only"] = [{"package": package, "test": name, "message": message}
+                               for package, name, message in service_only(summary)]
+    summary["complete"] = not summary["incomplete"]
+    summary["passed"] = summary["complete"] and not summary["service_only"]
+    path.write_text(json.dumps(summary, indent=2) + "\n")
+    return summary["passed"]
+
+
 def healthy(ctl, endpoints):
     check = subprocess.run([ctl, "--endpoints", endpoints, "--command-timeout=5s", "endpoint",
                             "health"], capture_output=True, text=True, timeout=60)
@@ -156,6 +219,33 @@ def healthy(ctl, endpoints):
 
 def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def describe(kubernetes, executables, backends):
+    """Check the Kubernetes tag, and return the summary header with the tool versions."""
+    tag = subprocess.run(["git", "describe", "--tags", "--exact-match"], cwd=kubernetes,
+                         capture_output=True, text=True).stdout.strip()
+    if tag != KUBERNETES_TAG:
+        raise SystemExit(f"Expected Kubernetes {KUBERNETES_TAG}, found {tag or 'no tag'}")
+    etcd = executables["etcd"]
+    return {
+        "kubernetes": tag,
+        "kubernetes_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=kubernetes,
+                                                     text=True).strip(),
+        "go": subprocess.check_output(["go", "version"], text=True).strip(),
+        "etcd": subprocess.check_output([etcd, "--version"], text=True).splitlines()[0],
+        "service_sha256": sha256(executables["service"]) if "service" in backends else None,
+        "deployment": "three members per backend on one host; tests use member 1",
+        "packages": {},
+    }
+
+
+def reset(work, backends):
+    """Delete the member data, logs, and summary of an earlier run. Keep the test binaries."""
+    (work / "bin").mkdir(parents=True, exist_ok=True)
+    for backend in backends:
+        shutil.rmtree(work / backend, ignore_errors=True)
+    (work / "summary.json").unlink(missing_ok=True)
 
 
 def main():
@@ -168,49 +258,58 @@ def main():
     parser.add_argument("--binary", type=Path, default=ROOT / "target/release/slatedb-etcd")
     parser.add_argument("--work", type=Path, default=ROOT / "tmp/kubernetes-integration")
     parser.add_argument("--backends", default="etcd,service")
-    parser.add_argument("--packages", default=",".join(PACKAGES),
-                        help="Comma-separated paths below test/integration")
+    parser.add_argument("--packages", default="all",
+                        help="Comma-separated paths below test/integration, or main, extra, all")
     parser.add_argument("--run", default="", help="Go test name expression")
     parser.add_argument("--timeout", default="60m", help="Timeout of one package run")
     args = parser.parse_args()
     # Stop the members also on SIGTERM.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    backends, packages = args.backends.split(","), expand(args.packages)
+    if not backends or not set(backends) <= {"etcd", "service"}:
+        parser.error("--backends takes etcd, service, or both")
+    if not packages:
+        parser.error("--packages selects no package")
     kubernetes, work = args.kubernetes.resolve(), args.work.resolve()
     args.etcd = args.etcd.resolve()
-    tag = subprocess.run(["git", "describe", "--tags", "--exact-match"], cwd=kubernetes,
-                         capture_output=True, text=True).stdout.strip()
-    if tag != KUBERNETES_TAG:
-        raise SystemExit(f"Expected Kubernetes {KUBERNETES_TAG}, found {tag or 'no tag'}")
-    backends = args.backends.split(",")
-    packages = [p for p in args.packages.split(",") if p]
     executables = {"etcd": args.etcd, "service": args.binary.resolve()}
-    summary = {
-        "kubernetes": tag,
-        "kubernetes_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=kubernetes,
-                                                     text=True).strip(),
-        "go": subprocess.check_output(["go", "version"], text=True).strip(),
-        "etcd": subprocess.check_output([args.etcd, "--version"], text=True).splitlines()[0],
-        "service_sha256": sha256(executables["service"]) if "service" in backends else None,
-        "deployment": "three members per backend on one host; tests use member 1",
-        "packages": {},
-    }
-    (work / "bin").mkdir(parents=True, exist_ok=True)
+    summary = describe(kubernetes, executables, backends)
+    reset(work, backends)
     ctl = args.etcd.parent / "etcdctl"
+    try:
+        compare(summary, kubernetes, work, backends, packages, executables, ctl, args)
+    finally:
+        # Write the summary also after an error, so that it lists the packages without a result.
+        passed = finish(summary, packages, backends, work / "summary.json")
+    print(table(summary, backends))
+    for package, reason in summary["incomplete"].items():
+        print(f"Incomplete: {package}: {reason}")
+    for row in summary["service_only"]:
+        print(f"\nService-only failure: {row['package']} {row['test']}\n{row['message'][-1500:]}")
+    print("Summary:", work / "summary.json")
+    raise SystemExit(0 if passed else 1)
+
+
+def compare(summary, kubernetes, work, backends, packages, executables, ctl, args):
     with ExitStack() as stack:
         urls, members = {}, {}
         for backend in backends:
             directory = work / backend
-            directory.mkdir(parents=True, exist_ok=True)
+            directory.mkdir(parents=True)
             endpoints = start_cluster(stack, directory, executables[backend], backend, 3, ctl,
                                       1000, QUOTA)
             urls[backend], members[backend] = "http://" + endpoints.split(",")[0], endpoints
             print(backend, "members at", endpoints, flush=True)
         summary["urls"] = urls
         for package in packages:
+            if not (kubernetes / "test/integration" / package).is_dir():
+                summary["packages"][package] = {"error": "no such package"}
+                print(f"{package}: no such package", flush=True)
+                continue
             try:
                 binary = build(kubernetes, package, work / "bin")
             except subprocess.CalledProcessError as error:
-                summary["packages"][package] = {"build_error": error.returncode}
+                summary["packages"][package] = {"error": f"build exit {error.returncode}"}
                 continue
             runs = summary["packages"].setdefault(package, {})
             for backend in backends:
@@ -225,9 +324,6 @@ def main():
                     print(f"{package} {backend}: WARNING: tests did not use {urls[backend]}",
                           flush=True)
             (work / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    print(table(summary, backends))
-    for package, name, message in service_only(summary):
-        print(f"\nService-only failure: {package} {name}\n{message[-1500:]}")
 
 
 if __name__ == "__main__":
