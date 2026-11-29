@@ -504,7 +504,8 @@ Each request reads earlier writes from a temporary overlay and retains its own e
 The overlay merges point reads and key index lookups only.
 It checks group writes first, then the key index or the small current-row cache, then SlateDB.
 A request that scans current or historical rows therefore starts a new group.
-Under Auth, a leased put also starts a group, because its permission check scans current keys.
+Under Auth, a leased Put also starts a group. Its permission check reads the keys of the lease
+from the applied key index, which does not hold the earlier writes of the group.
 Quota accounting includes each successful request before it checks the next request.
 The storage write includes all mutations and the last covered apply marker at one SlateDB sequence.
 The owner publishes the read view after the storage write. Most replies also wait for that write.
