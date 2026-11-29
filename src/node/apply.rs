@@ -268,7 +268,7 @@ pub struct Rebound {
 pub struct Built {
     pub(crate) index: u64,
     pub(crate) conf: raft::eraftpb::ConfState,
-    pub(crate) result: Result<Option<PreparedCheckpoint>>,
+    pub(crate) result: Result<PreparedCheckpoint>,
 }
 
 pub(super) struct Completion {
@@ -505,7 +505,7 @@ impl Executor {
             },
             Job::Checkpoint { delay, dir } => {
                 // The node decides if the error stops it. See `Node::checkpoint_built`.
-                let (index, conf, job) = match self.state.checkpoint_parts().await {
+                let (index, conf, data) = match self.state.checkpoint_parts().await {
                     Ok(parts) => parts,
                     Err(error) => {
                         let built = Built {
@@ -521,11 +521,8 @@ impl Executor {
                         tokio::time::sleep(delay).await;
                     }
                     let result = async {
-                        let Some(data) = job.await? else {
-                            return Ok(None);
-                        };
                         tokio::task::spawn_blocking(move || {
-                            PreparedCheckpoint::write(&dir, data.into()).map(Some)
+                            PreparedCheckpoint::write(&dir, data.into())
                         })
                         .await?
                     }

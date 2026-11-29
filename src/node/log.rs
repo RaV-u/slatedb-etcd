@@ -40,11 +40,11 @@ pub(super) enum Job {
         hs: Option<HardState>,
         snapshot: Option<Snapshot>,
     },
-    /// Truncate the log through `index`. An image is present only when a peer needs one.
+    /// Publish `image` as the record at `index` and truncate the log through `index`.
     Checkpoint {
         conf: raft::eraftpb::ConfState,
         index: u64,
-        image: Option<super::PreparedCheckpoint>,
+        image: super::PreparedCheckpoint,
     },
     #[cfg(test)]
     Panic,
@@ -107,7 +107,7 @@ impl Job {
                 snapshot: Some(snapshot),
                 ..
             } => snapshot.data.len(),
-            Self::Checkpoint { image, .. } => image.as_ref().map_or(0, |image| image.data.len()),
+            Self::Checkpoint { image, .. } => image.data.len(),
             _ => 0,
         }
     }
@@ -173,7 +173,7 @@ impl Executor {
                 .storage
                 .persist(&entries, hs.as_ref(), snapshot.as_ref())?,
             Job::Checkpoint { index, image, conf } => {
-                let attach = replaces_at(&self.storage, index, image.as_ref());
+                let attach = replaces_at(&self.storage, index, &image);
                 // A received snapshot can make this result obsolete.
                 if index > self.storage.snapshot_index() || attach {
                     self.storage
@@ -212,8 +212,8 @@ impl RaftStorage {
         conf: ConfState,
     ) -> Result<()> {
         let prepared = self.prepare_checkpoint(data)?;
-        let attach = replaces_at(self, index, Some(&prepared));
-        self.publish_checkpoint(index, Some(prepared), conf, attach)
+        let attach = replaces_at(self, index, &prepared);
+        self.publish_checkpoint(index, prepared, conf, attach)
     }
 
     /// Return true when the current snapshot record has no transferable image.
@@ -229,10 +229,7 @@ impl RaftStorage {
 /// transferable image, or it names another view checkpoint. A restart or a rebase can move the
 /// base to another checkpoint at the record index when retention deleted the one that the record
 /// names. The log worker and `RaftStorage::checkpoint_with_conf` both use this rule.
-fn replaces_at(storage: &RaftStorage, index: u64, image: Option<&PreparedCheckpoint>) -> bool {
-    let Some(image) = image else {
-        return false;
-    };
+fn replaces_at(storage: &RaftStorage, index: u64, image: &PreparedCheckpoint) -> bool {
     if index != storage.snapshot_index() {
         return false;
     }

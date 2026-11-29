@@ -410,7 +410,7 @@ async fn lose_a_checkpoint_object(lose: Lose) {
             panic!("expected a checkpoint result");
         };
         assert_eq!(built.index, 20);
-        assert!(matches!(built.result, Ok(Some(_))));
+        assert!(built.result.is_ok());
         executor.state.close().await.unwrap();
         writer.close().await.unwrap();
         return;
