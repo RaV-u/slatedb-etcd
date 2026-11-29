@@ -10,8 +10,7 @@ Commands use the repository root unless a guide states otherwise.
 | Select flags and memory limits | [Configuration](configuration.md) |
 | Enable Auth, TLS, and member changes | [Administration](administration.md) |
 | Check health, disk use, and recovery | [Operations](operations.md) |
-| Understand storage and the roadmap | [Architecture](architecture.md) |
-| Inspect current implementation details | [Implementation notes](internals.md) |
+| Understand the storage contract and execution model | [Architecture](architecture.md) |
 | Find module owners and change rules | [Module boundaries](modules.md) |
 | Use local diagnostics and injected faults | [Diagnostic APIs](diagnostics.md) |
 | Compare gRPC and local write latency | [Benchmarks](benchmarks.md) |
