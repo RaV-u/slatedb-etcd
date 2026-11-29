@@ -837,6 +837,44 @@ async fn a_manual_checkpoint_requests_its_publication_after_apply() {
     state.close().await.unwrap();
 }
 
+/// A manual checkpoint at an entry without a batch, such as an announcement, requests the
+/// publication through the batch before it. A later batch keeps the coverage of that
+/// publication at its row, below the index. The writer then requests again through the index,
+/// so the publication does not wait for the flush age. See #221.
+#[tokio::test]
+async fn a_manual_checkpoint_requests_again_after_a_later_batch() {
+    let (mut state, handles, _events, _announcements, _) = stranded_checkpoint().await;
+    let mut writer = new_writer(&handles, Duration::from_secs(60), clock());
+    let put = |key: &[u8]| crate::proto::etcdserverpb::RequestOp {
+        request: Some(crate::proto::etcdserverpb::request_op::Request::RequestPut(
+            crate::proto::etcdserverpb::PutRequest {
+                key: key.to_vec(),
+                value: b"value".to_vec(),
+                ..Default::default()
+            },
+        )),
+    };
+    let batch = state.applied + 1;
+    state.apply_etcd(batch, &put(b"first")).await.unwrap();
+    let index = batch + 1;
+    state.apply(index, None).await.unwrap();
+    assert!(writer.request_checkpoint(index, index));
+    assert_eq!(writer_through(&writer), Some(batch));
+    assert!(!writer.request_checkpoint(index, index));
+    // The publisher takes the request.
+    writer.progress().inner.lock().unwrap().publish_through = None;
+    state.apply_etcd(index + 1, &put(b"later")).await.unwrap();
+    assert!(writer.request_checkpoint(index, index + 1));
+    assert_eq!(writer_through(&writer), Some(index));
+    assert!(!writer.request_checkpoint(index, index + 1));
+    state.close().await.unwrap();
+}
+
+/// The batch through which a publication is due.
+fn writer_through(writer: &Writer) -> Option<u64> {
+    writer.progress().inner.lock().unwrap().publish_through
+}
+
 /// Apply announcement `id` at the next index and switch to its base.
 pub(super) async fn adopt_announced(state: &mut StateMachine, id: uuid::Uuid) {
     let index = state.applied + 1;
