@@ -530,15 +530,13 @@ impl Cache {
     /// pins none. A received record can also be above the base. The owner records the base once
     /// the base index reaches the record. See `Node::certify_base`.
     pub fn has_image(&self) -> bool {
-        let data = &self.durable.snapshot.data;
-        let stale = match crate::state::transfer::ViewDescriptor::decode(data) {
+        match crate::state::transfer::ViewDescriptor::decode(&self.durable.snapshot.data) {
             Ok(Some(view)) => self
                 .base
                 .get()
-                .is_none_or(|(checkpoint, _)| view.checkpoint().ok() != Some(checkpoint)),
+                .is_some_and(|(checkpoint, _)| view.checkpoint().ok() == Some(checkpoint)),
             _ => false,
-        };
-        crate::state::transfer::sendable(data) && !stale
+        }
     }
 }
 
