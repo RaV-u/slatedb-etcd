@@ -190,7 +190,6 @@ batches.
 | `--view-max-age` | `10s` | Age of the oldest unflushed write that starts a flush and checkpoint. |
 | `--view-pin-max` | `5m` | Age after which a read view fails with a retryable error. |
 | `--overlay-max-bytes` | 1073741824 | Leader admission limit of the overlay. Apply waits at 2x. |
-| `--max-clock-skew` | `5s` | Writer clock limit: behind the manifest, or above voters. |
 | `--view-retention` | `fenced` | `fenced` deletes unpinned view checkpoints. `off` keeps all. |
 
 The [shared state guide](shared-state-guide.md) gives the rules of the object store, access,
@@ -198,22 +197,12 @@ checkpoint retention, operations, and cost. The [design](shared-state.md) gives 
 The writer clock follows these rules:
 
 - The leader opens the writer when it takes the lead. The open fences the old writer. The leader
-  then checks that it still leads the same term. It waits until its clock passes the manifest
-  clock and the times of the newest L0 SST ID and compaction job ID. A fence while it still
-  leads opens the writer again.
-- With its clock over `--max-clock-skew` behind, the writer does not start. The member logs an
-  error, sets `clock_alarm` to `behind` in `/status`, exports
-  `slatedb_etcd_shared_clock_skew_milliseconds`, and tries again with a backoff. After three
-  refusals the leader hands over the lead.
-- A leader of several voters probes the clock of each voter every 500 ms. It caps each tick at
-  `--max-clock-skew` above the voter-majority clock that it estimates at admission. A leader
-  clock that is further ahead writes at the cap and sets `clock_alarm` to `ahead`. This is a
-  diagnostic, not a fault.
-- A writer without fresh clock samples of a voter majority waits. `/status` shows
-  `clock.waiting`, and `slatedb_etcd_shared_writer_clock_waiting` is 1. A wait that holds a
-  batch for 30 s is a `stalled` fault. A skew that missing voters could still support is
-  uncertain: the ticks stay at the bound, and `clock.uncertain` shows it without an alarm.
-- One voter has no clock probe. See [Clocks](shared-state.md#clocks).
+  then checks that it still leads the same term. A fence while it still leads opens the writer
+  again.
+- Members need synchronized clocks, for example with NTP. The writer clock is the later of the
+  stored writer time and the local clock. A leader whose clock is behind writes at the stored
+  time, and `/status` shows the lag at the writer open as `clock.behind_ms`. See
+  [Clocks](shared-state.md#clocks).
 
 ## Environment
 

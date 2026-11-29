@@ -72,8 +72,6 @@ pub(in crate::node) struct Writer {
     skip_raise: bool,
     /// The health of this member's writer. See `fault`.
     health: fault::Health,
-    /// A batch waits for the clock check since this time. See `Writer::note_clock_wait`.
-    clock_due: Option<Instant>,
     /// The writer reports of the voters, and the handoff of a writer incident.
     handoff: fault::Handoff,
     /// The write proofs of the learners that this leader promotes. See `write_proof`.
@@ -89,8 +87,6 @@ pub(in crate::node) struct Gauges {
     paused: prometheus::IntGauge,
     leading: prometheus::IntGauge,
     reopens: prometheus::IntGauge,
-    clock_alarm: prometheus::IntGauge,
-    clock_waiting: prometheus::IntGauge,
     failures: prometheus::IntGauge,
     faults: prometheus::IntCounter,
     pending_closes: prometheus::IntGauge,
@@ -125,16 +121,6 @@ impl Gauges {
             leading: gauge(
                 "slatedb_etcd_shared_writer_running",
                 "1 while the shared writer database of this member is open.",
-            )?,
-            clock_alarm: gauge(
-                "slatedb_etcd_shared_writer_clock_alarm",
-                "1 while the local clock is too far behind the writer clock or ahead of a voter \
-                 majority.",
-            )?,
-            clock_waiting: gauge(
-                "slatedb_etcd_shared_writer_clock_waiting",
-                "1 while the writer waits for the clock samples of a voter majority or for its \
-                 clock bound.",
             )?,
             reopens: gauge(
                 "slatedb_etcd_shared_writer_reopens",
@@ -194,7 +180,6 @@ impl Writer {
             #[cfg(test)]
             skip_raise: false,
             health: fault::Health::default(),
-            clock_due: None,
             handoff: fault::Handoff::default(),
             proofs: write_proof::Proofs::default(),
             prober,
@@ -239,7 +224,6 @@ impl Writer {
             }
             self.health.end();
             self.handoff.lead(false);
-            self.clock_due = None;
             if !leader {
                 self.clock.stand_down();
             }
@@ -368,8 +352,6 @@ impl Writer {
             "running": self.running(),
             "paused": self.paused,
             "rejected_base": self.rejected.status(),
-            "clock_skew_ms": self.clock.skew.load(std::sync::atomic::Ordering::Relaxed),
-            "clock_alarm": self.clock.alarm_name(),
             "clock": self.clock.status(),
             "reopens": self.reopens.load(std::sync::atomic::Ordering::Relaxed),
             "reports": self.reports.lock().unwrap().len(),
@@ -389,7 +371,7 @@ impl Writer {
         self.prober.clone()
     }
 
-    /// The clock check of this member's writer.
+    /// The SlateDB clock of this member's writer.
     pub(in crate::node) fn clock(&self) -> &Clock {
         &self.clock
     }
@@ -497,11 +479,6 @@ impl Writer {
         }
     }
 
-    /// Return true when the next tick sends the clock probes.
-    pub(super) fn probe_due(&self) -> bool {
-        (self.ticks + 1).is_multiple_of(clock::PROBE_TICKS)
-    }
-
     /// Count a node tick. Set the gauges with the base index `base` and the overlay size
     /// `bytes`, request the publication of a follower's manual checkpoint on the leader, and
     /// poll the checkpoints while apply waits. `committed` is the delivered commit index, and
@@ -524,11 +501,6 @@ impl Writer {
             gauges
                 .leading
                 .set(self.open.lock().unwrap().is_some().into());
-            gauges
-                .clock_alarm
-                .set(self.clock.alarm_name().is_some().into());
-            let waiting = self.clock.waiting() || self.clock.uncertain();
-            gauges.clock_waiting.set(waiting.into());
             gauges
                 .reopens
                 .set(self.reopens.load(std::sync::atomic::Ordering::Relaxed) as i64);
@@ -756,7 +728,6 @@ impl Writer {
     /// checks.
     pub(super) fn tick_health(&mut self, leader: bool) {
         if leader {
-            self.note_clock_wait();
             self.health.check(self.waiting());
         }
         if let Some(gauges) = &self.gauges {
@@ -813,26 +784,13 @@ impl Writer {
 
     /// The time since work that the publisher has not started became due: the oldest unflushed
     /// write at its age limit, or an explicit publication request. A writer that is not open
-    /// holds the progress of an earlier one, so only an open writer counts. A batch that waits
-    /// for clock samples or for its clock bound counts too, open writer or not. See
-    /// `note_clock_wait`.
+    /// holds the progress of an earlier one, so only an open writer counts.
     pub(super) fn waiting(&self) -> Option<Instant> {
         if self.open.lock().unwrap().is_none() {
-            return self.clock_due;
+            return None;
         }
         let aged = self.progress.deadline(self.max_age);
-        aged.into_iter()
-            .chain(self.progress.requested())
-            .chain(self.clock_due)
-            .min()
-    }
-
-    /// Note on a leader tick whether the clock check holds due work: the writer waits for
-    /// samples or for its bound, and a batch waits for the writer. An idle writer that waits
-    /// is no due work, so its wait never becomes a stall.
-    pub(super) fn note_clock_wait(&mut self) {
-        let due = self.clock.waiting() && self.queue.has_after(self.progress.written());
-        self.clock_due = due.then(|| self.clock_due.unwrap_or_else(Instant::now));
+        aged.into_iter().chain(self.progress.requested()).min()
     }
 }
 
@@ -875,14 +833,6 @@ impl Writer {
         &self.health
     }
 
-    pub(super) fn clock_due(&self) -> Option<Instant> {
-        self.clock_due
-    }
-
-    pub(super) fn set_clock_due(&mut self, due: Option<Instant>) {
-        self.clock_due = due;
-    }
-
     pub(super) fn proofs(&self) -> &write_proof::Proofs {
         &self.proofs
     }
@@ -913,7 +863,7 @@ impl Writer {
         self.skip_raise = true;
     }
 
-    /// Skew the wall clock of this writer and of its probe replies.
+    /// Skew the wall clock of this writer.
     pub(in crate::node) fn set_clock(&mut self, now_ms: Millis) {
         self.clock.now_ms = now_ms;
     }

@@ -150,10 +150,6 @@ struct Args {
     /// above twice this size.
     #[arg(long, default_value_t = slatedb_etcd::server::DEFAULT_OVERLAY_MAX_BYTES)]
     overlay_max_bytes: u64,
-    /// Shared mode: a new leader does not start its writer while its clock is behind the shared
-    /// writer clock by more than this.
-    #[arg(long, default_value = "5s", value_parser = humantime::parse_duration)]
-    max_clock_skew: std::time::Duration,
     /// Shared mode: `fenced` deletes unpinned old view checkpoints, with a known race against a
     /// new leader. `off` keeps every view checkpoint, so storage grows without a bound.
     #[arg(long, value_enum, default_value = "fenced")]
@@ -311,7 +307,6 @@ async fn run(args: Args) -> Result<()> {
         view_max_age: args.view_max_age,
         view_pin_max: args.view_pin_max,
         overlay_max_bytes: args.overlay_max_bytes,
-        max_clock_skew: args.max_clock_skew,
         view_retention: args.view_retention,
         fault_controls: args.enable_fault_controls,
     };

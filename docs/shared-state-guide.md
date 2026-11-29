@@ -146,20 +146,14 @@ Manual cleanup with `off`:
 
 ## Clocks
 
-SlateDB starts a writer's clock at the `last_l0_clock_tick` of the manifest. A new leader waits
-until its local clock passes that tick and the time of the newest L0 SST ID. If the local clock
-is behind by more than `--max-clock-skew`, 5 s by default, the writer does not start. The member
-logs an error, sets `clock_alarm` to `behind` in `/status`, sets
-`slatedb_etcd_shared_clock_skew_milliseconds`, and tries again with a backoff.
+The writer clock is the later of the stored writer time and the local clock. It never goes
+back. A new leader whose clock is behind writes at once at the stored time. Its clock stands
+still until the local clock passes it. `/status` shows the lag at the writer open as
+`clock.behind_ms`, and `slatedb_etcd_shared_clock_skew_milliseconds` exports it.
 
-The leader also probes the clock of each voter every 500 ms. It caps each tick at
-`--max-clock-skew` above the voter-majority clock that it estimates at admission. A leader
-clock that is further ahead writes at the cap and sets `clock_alarm` to `ahead`. While too few
-voters answer the probe, the writer waits and `/status` shows `clock.waiting`.
-
-After three clock refusals the leader hands the lead to a voter without a writer fault. Keep host
-clocks synchronized with NTP, also on the host of a snapshot restore. See
-[Clocks](shared-state.md#clocks).
+Keep host clocks synchronized with NTP, also on the host of a snapshot restore. A leader with a
+fast clock moves the stored time ahead, and SlateDB's GC and checkpoint age limits are short by
+that amount until real time catches up. See [Clocks](shared-state.md#clocks).
 
 ## Memory
 
@@ -280,8 +274,8 @@ members.
 | A checkpoint open fails | The member tries again with a backoff from 100 ms to 2 s |
 | An announcement is lost | The writer announces the checkpoint again with the same backoff |
 | A member reads a deleted SST | The read fails and can retry. Apply rebuilds from a newer base |
-| The new leader's clock is behind | The writer waits, or refuses above `--max-clock-skew` |
-| The leader's clock is ahead of the voters | The writer writes at the cap |
+| The new leader's clock is behind | The writer writes at once at the stored time |
+| The leader's clock is ahead of the voters | The writer writes at its clock |
 | All members restart | Each member opens the newest checkpoint and replays its log |
 | A member uses another bucket or prefix | Peers refuse its traffic. It cannot join the quorum |
 | The shared database is lost | All members lose state together. Restore from a backup |

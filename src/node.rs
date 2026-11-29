@@ -40,8 +40,9 @@ mod maintenance;
 mod proposal;
 pub use forwarding::ForwardView;
 pub(crate) use forwarding::LocalRead;
+#[cfg(test)]
+pub(crate) use shared::Millis;
 pub(crate) use shared::WriterReport;
-pub(crate) use shared::{Millis, ProbeReply, ProbeRequest, PROBE_ROUTE};
 pub(crate) use shared::{Prober, WriteProbeReply, WriteProbeRequest, WRITE_PROBE_ROUTE};
 mod quorum_put;
 mod read;
@@ -187,9 +188,6 @@ pub struct NodeOptions {
     /// Shared mode: the leader rejects client proposals above this overlay size. Apply waits
     /// above twice this size.
     pub overlay_max_bytes: u64,
-    /// Shared mode: a new writer does not start while the local clock is behind the manifest
-    /// clock by more than this.
-    pub max_clock_skew: Duration,
     /// Shared mode: whether the leader deletes old view checkpoints.
     pub view_retention: crate::state::ViewRetention,
     /// Shared mode: the rows of a native snapshot that seed a new cluster.
@@ -305,10 +303,6 @@ pub struct Node {
     /// Simulation: the leader does not propose compaction steps, as if their reads were slow.
     #[cfg(test)]
     hold_compact_steps: bool,
-    /// Tests: run the clock check of the shared writer also with a manual transport. Probes
-    /// still need the peer routes, so the test gives the samples itself.
-    #[cfg(test)]
-    clock_in_manual: bool,
     /// The term and index of the first `SeedMembers` proposal of this member in its last term.
     members_proposed: Option<(u64, u64)>,
     /// The last term in which this member proposed its digest again. See `propose_members`.
@@ -503,7 +497,7 @@ impl Node {
             "Milliseconds that the local clock is behind the shared writer clock.",
         )?;
         state.metrics.registry.register(Box::new(gauge.clone()))?;
-        let clock = shared::Clock::system(options.max_clock_skew, Some(gauge));
+        let clock = shared::Clock::system(Some(gauge));
         let retained = prometheus::IntGauge::new(
             "slatedb_etcd_shared_view_checkpoints",
             "View checkpoints of the shared state. Each one pins its SSTs.",
@@ -536,8 +530,6 @@ impl Node {
             quota_warned: false,
             #[cfg(test)]
             hold_compact_steps: false,
-            #[cfg(test)]
-            clock_in_manual: false,
             metrics,
             last_observed_leader: 0,
             watch_feed: watch::Publisher::new(crate::watch::FeedState {
@@ -658,12 +650,7 @@ impl Node {
         self.writer.prober()
     }
 
-    /// Shared mode: the wall clock that this member returns to a clock probe of the leader.
-    pub(crate) fn probe_clock(&self) -> Millis {
-        self.writer.clock().now_ms.clone()
-    }
-
-    /// Tests: skew the wall clock of this member's writer and of its probe replies.
+    /// Tests: skew the wall clock of this member's writer.
     #[cfg(test)]
     pub(crate) fn set_clock(&mut self, now_ms: Millis) {
         self.writer.set_clock(now_ms);
@@ -1122,11 +1109,9 @@ impl Node {
             Event::PeerProcess { member, process } => {
                 let changed = self.raw.store().process(member) != process;
                 self.raw.store().note_process(member, process);
-                // A new voter process drops its clock sample before the next batch admission. A
-                // new learner process drops its write proof and its running probe at once. A late
-                // frame of the earlier process then cannot bring that proof back.
+                // A new learner process drops its write proof and its running probe at once. A
+                // late frame of the earlier process then cannot bring that proof back.
                 if changed {
-                    self.tick_clock(false);
                     self.writer.forget_proof(member);
                 }
             }

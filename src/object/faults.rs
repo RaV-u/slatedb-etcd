@@ -80,6 +80,8 @@ pub(crate) const DETACH_STATE_PUT: u8 = 23;
 pub(crate) const GONE_STATE_DELETE: u8 = 24;
 /// Delete each object in the shared database, then report it as not found.
 pub(crate) const NOT_FOUND_STATE_DELETE: u8 = 25;
+/// Hold every SST read until the mode changes. Each held read adds an `entered` permit.
+pub(crate) const HOLD_SST_GET: u8 = 26;
 
 impl FaultStore {
     pub fn new(inner: Arc<dyn ObjectStore>) -> Self {
@@ -282,6 +284,10 @@ impl ObjectStore for FaultStore {
                 path: path.to_string(),
                 source: std::io::Error::new(std::io::ErrorKind::NotFound, "injected loss").into(),
             });
+        }
+        if mode == HOLD_SST_GET && path.as_ref().ends_with(".sst") {
+            self.entered.add_permits(1);
+            self.hold(HOLD_SST_GET).await;
         }
         if mode == DELAY_SST_GET && path.as_ref().ends_with(".sst") {
             let delay = self.delay_ms.load(Ordering::SeqCst);

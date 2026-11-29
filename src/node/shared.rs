@@ -154,11 +154,8 @@ async fn attempt<T>(
 ///
 /// 1. The open increments the writer epoch, which fences an older writer.
 /// 2. After the open, the member must still lead the same term. Otherwise it closes the writer.
-/// 3. The local clock must pass the manifest's `last_l0_clock_tick` and the time of its newest
-///    L0 SST ID. Over the skew limit the writer does not start, and the task tries again after
-///    a backoff. Before the open, a leader of several voters waits for the clock samples of a
-///    majority. Each batch then gets a tick at or below the bound of `clock::Gate`. A leader
-///    clock ahead of a majority fails the materializer with a clock fault.
+/// 3. The writer clock starts at the stored floor: the manifest's `last_l0_clock_tick`, the
+///    time of its newest L0 SST ID, and the newest compaction job. See `clock::Gate`.
 /// 4. The materializer and the publisher start. After an error while this member still leads,
 ///    `fault::recover` decides. A fence opens the writer again at once. A storage or data error
 ///    abandons the writer, and the task opens it again after a backoff. The overlay keeps every
@@ -194,8 +191,7 @@ async fn lead(publisher: Publisher, leading: Leading) -> Result<()> {
                 _ = stop_requested(&mut stopped) => return Ok(()),
             }
         }
-        // A leader of several voters waits for the clock samples of a majority before its
-        // open. The wait is no writer fault, so no step timer runs. See `Clock::gate`.
+        // A member that stopped leading waits here until the node stops this task.
         let gate = match attempt(clock.gate(), &mut stopped, &mut health).await {
             Attempt::Done(gate) => gate,
             Attempt::Stopped => return Ok(()),
@@ -229,17 +225,10 @@ async fn lead(publisher: Publisher, leading: Leading) -> Result<()> {
                 continue;
             }
         }
-        let opening = open_writer(&publisher, &clock, &gate);
+        let opening = open_writer(&publisher, &gate);
         let opened = attempt(opening, &mut stopped, &mut health);
         let (db, stored) = match opened.await {
-            Attempt::Done(Ok(None)) => {
-                delay = health.failed(
-                    fault::Fault::Clock,
-                    "the local clock is behind the stored writer clock",
-                );
-                continue;
-            }
-            Attempt::Done(Ok(Some((db, stored)))) => {
+            Attempt::Done(Ok((db, stored))) => {
                 // The open wrote the manifest. The next step has its own timer.
                 health.progressed();
                 fenced = false;
@@ -274,29 +263,9 @@ async fn lead(publisher: Publisher, leading: Leading) -> Result<()> {
             close(db).await;
             return Ok(());
         }
-        // The floor also holds the time of the newest L0 SST ID. See `clock::floor`.
+        // The opened manifest can hold a later floor. See `clock::floor`.
         let tick = clock::floor(&db.manifest()).max(stored);
-        let passed = match attempt(clock.pass(tick), &mut stopped, &mut health).await {
-            Attempt::Done(passed) => passed,
-            Attempt::Stopped => {
-                close(db).await;
-                return Ok(());
-            }
-            Attempt::Restarted => {
-                health.abandon(db);
-                delay = health.restarted();
-                continue;
-            }
-        };
-        if !passed {
-            // The fault counts at once. The close of this writer can wait on its I/O.
-            delay = health.failed(
-                fault::Fault::Clock,
-                "the local clock is behind the shared writer clock",
-            );
-            health.abandon(db);
-            continue;
-        }
+        clock.note_stored(tick);
         gate.floor(tick);
         health.opened();
         #[cfg(test)]
@@ -355,23 +324,14 @@ async fn lead(publisher: Publisher, leading: Leading) -> Result<()> {
     }
 }
 
-/// Open the writer `Db` on `gate`. Return the `Db` and the stored floor, or `None` when the
-/// local clock is behind that floor.
-async fn open_writer(
-    publisher: &Publisher,
-    clock: &Clock,
-    gate: &Arc<clock::Gate>,
-) -> Result<Option<(slatedb::Db, i64)>> {
+/// Open the writer `Db` on `gate`. Return the `Db` and the stored floor.
+async fn open_writer(publisher: &Publisher, gate: &Arc<clock::Gate>) -> Result<(slatedb::Db, i64)> {
     // The gate starts at the floor of the stored state, so the compactor and the flushes of
-    // the new `Db` take no ID time below it. See `clock::stored_floor`. The behind check of
-    // that floor comes first, so a floor far ahead never reaches the gate or SlateDB.
+    // the new `Db` take no ID time below it. See `clock::stored_floor`.
     let stored = clock::stored_floor(&publisher.admin).await?;
-    if !clock.pass(stored).await {
-        return Ok(None);
-    }
     gate.floor(stored);
     let db = publisher.source.open_writer_on(gate.clone()).await?;
-    Ok(Some((db, stored)))
+    Ok((db, stored))
 }
 
 /// Start the writer of `term` on `db`: reset the progress and fill the `Open` slot. Return the
@@ -471,13 +431,10 @@ async fn write_batches(
         return Ok(());
     }
     for (seq, batch) in batches {
-        // The tick of the batch is fixed before SlateDB gets it. See `clock::Gate`.
-        let admitted = gate.admit().await;
-        #[cfg(test)]
-        gate.held().await;
+        // A writer of an ended term writes no batch. See `clock::Gate`.
+        gate.admit().await;
         db.write_with_options(batch.to_storage(), &WriteOptions { seqnum: seq })
             .await?;
-        admitted.done();
         *next = seq;
         progress.wrote(owner, seq);
     }
@@ -1034,8 +991,7 @@ impl Node {
     pub(super) fn sync_writer(&mut self) {
         let leader = self.raw.raft.state == StateRole::Leader;
         let term = self.raw.raft.term;
-        // A new leader probes the voters at once. Its first write waits for their samples.
-        self.tick_clock(true);
+        self.tick_clock();
         self.writer.lead_proofs(leader.then_some(term));
         self.writer.sync(leader, term, &self.events);
     }
@@ -1150,8 +1106,7 @@ impl Node {
     /// leader's demand for a base.
     pub(super) fn tick_shared(&mut self) -> Result<()> {
         self.certify_base()?;
-        let probe = self.writer.probe_due();
-        self.tick_clock(probe);
+        self.tick_clock();
         self.tick_writer_health();
         let (base, _, bytes) = self.state.view;
         let leader = self.raw.raft.state == StateRole::Leader;
@@ -1342,80 +1297,15 @@ impl Node {
 }
 
 impl Node {
-    /// The voters, each with the process of its last transport frame.
-    fn clock_voters(&self) -> BTreeMap<u64, Option<u64>> {
-        let id = self.options.id;
-        self.raw
-            .raft
-            .prs()
-            .conf()
-            .voters()
-            .ids()
-            .iter()
-            .map(|voter| {
-                let process = match voter == id {
-                    true => Some(crate::peer::process_id()),
-                    false => self.raw.store().process(voter),
-                };
-                (voter, process)
-            })
-            .collect()
-    }
-
-    /// Give the clock check the term and the voters of this leader. With `probe`, send a clock
-    /// probe to each other voter. A manual transport has no peer routes, so the check is off.
-    /// The node also calls it at once when Raft applies a configuration change or a voter
-    /// process changes, so the next batch admission sees the new voters.
-    pub(in crate::node) fn tick_clock(&mut self, probe: bool) {
-        #[cfg(test)]
-        let manual = self.manual_transport && !self.clock_in_manual;
-        #[cfg(not(test))]
-        let manual = self.manual_transport;
-        if manual {
+    /// Give the writer clock the term that this member leads. A manual transport leaves the
+    /// clock unmanaged, so a DST open gets its gate at once.
+    pub(in crate::node) fn tick_clock(&mut self) {
+        if self.manual_transport {
             return;
         }
-        let leader = self.raw.raft.state == StateRole::Leader;
-        if !leader {
-            self.writer.clock().stand_down();
-            return;
-        }
-        let voters = self.clock_voters();
-        self.writer
-            .clock()
-            .configure(self.raw.raft.term, self.options.id, voters.clone());
-        self.writer.clock().observe();
-        if !probe || self.manual_transport {
-            return;
-        }
-        for &peer in voters.keys().filter(|peer| **peer != self.options.id) {
-            let Some(address) = self
-                .state
-                .members
-                .members
-                .get(&peer)
-                .and_then(|member| member.peer_ur_ls.first())
-            else {
-                continue;
-            };
-            let url = format!("{}{PROBE_ROUTE}", crate::cluster::url(address));
-            let request = self.peer.headers(self.options.transport.http.post(url));
-            let clock = self.writer.clock().clone();
-            let probe = clock.probe();
-            tokio::spawn(async move {
-                let sent = (clock.mono_ms)();
-                let replied = async {
-                    let body = ProbeRequest { nonce: probe.nonce };
-                    let response = request.timeout(PROBE_TIMEOUT).json(&body).send().await?;
-                    response.error_for_status()?.json::<ProbeReply>().await
-                };
-                match replied.await {
-                    Ok(reply) => {
-                        let received = (clock.mono_ms)();
-                        clock.sample(peer, probe, reply, sent, received);
-                    }
-                    Err(error) => tracing::debug!(%error, peer, "a clock probe failed"),
-                }
-            });
+        match self.raw.raft.state == StateRole::Leader {
+            true => self.writer.clock().lead(self.raw.raft.term),
+            false => self.writer.clock().stand_down(),
         }
     }
 }
@@ -1666,11 +1556,9 @@ impl Node {
         let term = self.raw.raft.term;
         let publisher = self.writer.publisher(fault::Health::default().begin());
         let clock = self.writer.clock();
-        // The node does not manage the clock, so the gate comes at once and has no check.
+        // The node does not manage the clock, so the gate comes at once with no term.
         let gate = clock.gate().await;
-        let Some((db, stored)) = open_writer(&publisher, clock, &gate).await? else {
-            return Ok(false);
-        };
+        let (db, stored) = open_writer(&publisher, &gate).await?;
         let db = Arc::new(db);
         let close = || db.close_with_options(slatedb::config::CloseOptions { flush_type: None });
         if deposed {
@@ -1678,10 +1566,7 @@ impl Node {
             return Ok(true);
         }
         let tick = clock::floor(&db.manifest()).max(stored);
-        if !clock.pass(tick).await {
-            let _ = close().await;
-            return Ok(false);
-        }
+        clock.note_stored(tick);
         gate.floor(tick);
         // The lead must be unchanged after the open.
         let leading = (self.raw.raft.state == StateRole::Leader, self.raw.raft.term);
@@ -1838,10 +1723,10 @@ mod rejected;
 mod write_proof;
 mod writer;
 pub(super) use clock::Clock;
-use clock::PROBE_TIMEOUT;
 #[cfg(test)]
-pub(super) use clock::{probe_nonce, Gate};
-pub(crate) use clock::{Millis, ProbeReply, ProbeRequest, PROBE_ROUTE};
+pub(super) use clock::Gate;
+#[cfg(test)]
+pub(crate) use clock::Millis;
 use defragment::Defragment;
 #[cfg(test)]
 use defragment::DefragmentStep;
