@@ -85,6 +85,14 @@ pub(crate) struct Servers {
 /// Range of a large prefix succeeds as it does on etcd.
 pub(crate) const MAX_RANGE_RESPONSE_BYTES: usize = i32::MAX as usize;
 
+/// The largest KV request, as etcd's default `--max-request-bytes`. A larger request fails with
+/// `InvalidArgument` "etcdserver: request is too large".
+const MAX_REQUEST_BYTES: usize = 1536 * 1024;
+
+/// The largest KV message that gRPC decodes: the request limit plus etcd's 512 KiB gRPC overhead.
+/// A request between the two limits reaches the size check, so it gets etcd's error.
+const MAX_REQUEST_MESSAGE_BYTES: usize = MAX_REQUEST_BYTES + 512 * 1024;
+
 impl Servers {
     pub(crate) fn new(
         member: u64,
@@ -102,7 +110,7 @@ impl Servers {
                 .max_encoding_message_size(64 * 1024 * 1024),
             auth: auth_server::AuthServer::new(service.clone()),
             kv: KvServer::new(service.clone())
-                .max_decoding_message_size(1536 * 1024)
+                .max_decoding_message_size(MAX_REQUEST_MESSAGE_BYTES)
                 .max_encoding_message_size(MAX_RANGE_RESPONSE_BYTES),
             lease: lease_server::LeaseServer::new(service.clone()),
             watch: watch_server::WatchServer::new(service)
@@ -183,10 +191,10 @@ impl Service {
         credentials: crate::auth::Credentials,
     ) -> Result<ResponseOp, Status> {
         let request = RequestOp { request: Some(op) };
-        if request.encoded_len() > 1536 * 1024 {
-            return Err(Status::resource_exhausted(
-                "etcdserver: request is too large",
-            ));
+        if request.encoded_len() > MAX_REQUEST_BYTES {
+            // etcd returns this code and text. kube-apiserver matches both, and then it writes
+            // the object again without its managed fields.
+            return Err(Status::invalid_argument("etcdserver: request is too large"));
         }
         mvcc::validate(&request).map_err(|e| e.status())?;
         if let Some(response) = self.local_read(&request, &credentials).await? {

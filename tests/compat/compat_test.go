@@ -517,6 +517,11 @@ func TestDifferentialKV(t *testing.T) {
 	check("binary_put", clientv3.OpPut("\x00\xff", "\x00\xff\x80"))
 	check("binary_get", clientv3.OpGet("\x00\xff"))
 	check("empty_value", clientv3.OpPut("empty", ""))
+	// etcd accepts a gRPC message up to 2 MiB and rejects a request above 1.5 MiB with
+	// InvalidArgument. kube-apiserver matches that error before it retries a smaller object.
+	check("request_at_limit", clientv3.OpPut("large", strings.Repeat("v", 1536*1024-64)))
+	check("request_too_large", clientv3.OpPut("large", strings.Repeat("v", 1700*1024)))
+	check("request_too_large_in_grpc_overhead", clientv3.OpPut("large", strings.Repeat("v", 1980*1024)))
 	check("prefix_a", clientv3.OpPut("p/a", "z"))
 	check("prefix_b", clientv3.OpPut("p/b", "a"))
 	check("prefix_c", clientv3.OpPut("p/c", "m"))
