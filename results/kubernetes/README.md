@@ -27,8 +27,22 @@ Three full runs gave the same result. Upstream skips eight `RunTestList` subtest
 cache on both backends. The cacher `WatchFromZero` case is left out, because its compaction
 helper changes unexported fields.
 
+## Kubernetes integration tests
+
+[integration.md](integration.md) runs 53 original integration packages of Kubernetes v1.34.1
+against slatedb-etcd and etcd v3.6.5. kube-apiserver runs in each test process.
+
+| Backend | Top-level pass | Fail | Skip |
+| --- | --- | --- | --- |
+| etcd v3.6.5 | 527 | 2 | 4 |
+| slatedb-etcd | 523 | 6 | 4 |
+
+The 4 extra failures have one cause. slatedb-etcd rejects a request of 1.5 MiB to 2 MiB with a
+gRPC `OutOfRange` error. etcd returns `InvalidArgument` "etcdserver: request is too large", and
+kube-apiserver then retries the write without `managedFields`.
+
 ## Open work
 
+- Return etcd's error for a request above 1.5 MiB.
 - Run the Kubernetes conformance tests on the k3s demo.
-- Run the Kubernetes integration tests.
 - Run kind and kubeadm with an external slatedb-etcd cluster.
