@@ -17,7 +17,7 @@ import (
 func TestCoreDNSDiscovery(t *testing.T) {
 	for _, kind := range []string{"service", "etcd"} {
 		t.Run(kind, func(t *testing.T) {
-			client := backend(t, kind)
+			client := backend(t, kind, 0)
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			plugin := &etcd.Etcd{Client: client, PathPrefix: "/skydns", Zones: []string{"example.org."}}

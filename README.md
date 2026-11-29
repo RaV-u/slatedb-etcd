@@ -140,7 +140,7 @@ See [compatibility results and limits](COMPATIBILITY.md) before you choose a wor
 ### Kubernetes
 
 Kubernetes is not a supported backend yet. The compose profile runs k3s on slatedb-etcd for
-evaluation. CI runs selected original Kubernetes storage tests against both slatedb-etcd and
+evaluation. Full CI runs 108 original Kubernetes storage cases against both slatedb-etcd and
 etcd. See [Kubernetes results](results/kubernetes/README.md) for the cases that pass and fail.
 
 ### Performance
