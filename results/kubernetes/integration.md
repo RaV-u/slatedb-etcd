@@ -96,14 +96,28 @@ The scheduler subpackages did not run.
 
 ## Service-only failures
 
-| Package | Test | Message |
+Each test failed with a Tonic decode error. The two `controlplane` cases got:
+
+```text
+got: rpc error: code = OutOfRange desc = Error, decoded message length too large: found 1764857
+bytes, the limit is: 1572864 bytes;want: etcdserver: request is too large
+```
+
+The four `apiserver/apply` cases got this error from Create, Update, or Patch:
+
+```text
+unable to create large test configMap: rpc error: code = OutOfRange desc = Error, decoded message
+length too large: found 1648017 bytes, the limit is: 1572864 bytes
+```
+
+| Package | Test | Request bytes |
 | --- | --- | --- |
-| controlplane | `TestObjectSizeResponses/1_MB_labels` | `got: rpc error: code = OutOfRange desc = Error, decoded message length too large: found 1764857 bytes, the limit is: 1572864 bytes;want: etcdserver: request is too large` |
-| controlplane | `TestObjectSizeResponses/1_MB_finalizers` | Same, with 1801777 bytes |
-| apiserver/apply | `TestCreateVeryLargeObject` | `unable to create large test configMap: rpc error: code = OutOfRange desc = Error, decoded message length too large: found 1648017 bytes, the limit is: 1572864 bytes` |
-| apiserver/apply | `TestUpdateVeryLargeObject` | Same, from Update, with 1648127 bytes |
-| apiserver/apply | `TestPatchVeryLargeObject` | Same, from Patch, with 1648123 bytes |
-| apiserver/apply | `TestPatchVeryLargeObjectCBORApply` | Same, from Patch, with 1648123 bytes |
+| controlplane | `TestObjectSizeResponses/1_MB_labels` | 1,764,857 |
+| controlplane | `TestObjectSizeResponses/1_MB_finalizers` | 1,801,777 |
+| apiserver/apply | `TestCreateVeryLargeObject` | 1,648,017 |
+| apiserver/apply | `TestUpdateVeryLargeObject` | 1,648,127 |
+| apiserver/apply | `TestPatchVeryLargeObject` | 1,648,123 |
+| apiserver/apply | `TestPatchVeryLargeObjectCBORApply` | 1,648,123 |
 
 The apply tests then report `expected to fail to update object using Apply patch, but
 succeeded`. This is a consequence: the create failed, so the Apply creates a small object.
@@ -137,7 +151,7 @@ A direct client probe on the same clusters gave this result:
 | Put or Txn value | etcd | Service |
 | --- | --- | --- |
 | 1,560,000 bytes | OK | OK |
-| 1,600,000 to 2,000,000 bytes | `InvalidArgument`, `etcdserver: request is too large` | `OutOfRange`, `decoded message length too large` |
+| 1,600,000 to 2,000,000 bytes | `InvalidArgument`, "request is too large" | `OutOfRange` |
 | 2,100,000 bytes | Client `ResourceExhausted` | Client `ResourceExhausted` |
 
 The two backends accept the same sizes. Only the error status differs.
