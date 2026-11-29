@@ -181,7 +181,13 @@ impl Source {
             "an injected open failure"
         );
         let opening = self.reserve_open(id)?;
-        let base = Base::open(self.store.clone(), &self.state(), id, self.cache.clone()).await?;
+        let base = Base::open(
+            self.store.clone(),
+            &self.state(),
+            id,
+            Some(self.cache.clone()),
+        )
+        .await?;
         let base = Arc::new(base);
         // The reservation ends only after the base is pinned.
         self.pins
@@ -551,30 +557,6 @@ pub(crate) async fn retain(
     }
     drop(retiring);
     result
-}
-
-/// Open the newest `view-` checkpoint at or below index `limit` that holds the membership.
-///
-/// A checkpoint that retention deleted after the listing is skipped. The rebase does not use a
-/// base below its base index.
-async fn newest_base_through(
-    admin: &slatedb::admin::Admin,
-    source: &Source,
-    limit: u64,
-) -> Result<Option<Arc<Base>>> {
-    for (seq, checkpoint) in view_checkpoints(admin).await?.into_iter().rev() {
-        // The name holds a lower bound of `F`. The base holds `F` itself.
-        if seq > limit {
-            continue;
-        }
-        let Some(base) = open_present(source, checkpoint.id).await? else {
-            continue;
-        };
-        if base.applied <= limit && base.get(crate::cluster::KEY).await?.is_some() {
-            return Ok(Some(base));
-        }
-    }
-    Ok(None)
 }
 
 /// Open checkpoint `id`, or return `None` when it is gone: retention deleted it, or deletes it

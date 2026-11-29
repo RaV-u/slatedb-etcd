@@ -40,18 +40,27 @@ pub(crate) struct Segment {
 }
 
 /// The upper end of a scan.
-pub(crate) enum End<'a> {
+pub(crate) enum End {
     /// Keys below this key.
-    Before(&'a [u8]),
+    Before(Vec<u8>),
     /// Keys that start with this prefix.
-    Prefix(&'a [u8]),
+    Prefix(Vec<u8>),
 }
 
-impl End<'_> {
+impl End {
     fn contains(&self, key: &[u8]) -> bool {
         match self {
-            Self::Before(end) => key < *end,
+            Self::Before(end) => key < end.as_slice(),
             Self::Prefix(prefix) => key.starts_with(prefix),
+        }
+    }
+
+    /// The exclusive upper bound of a descending scan. A prefix scan walks down from the end of
+    /// the keys and skips the keys past the prefix.
+    pub(crate) fn upper(&self) -> Bound<&[u8]> {
+        match self {
+            Self::Before(end) => Bound::Excluded(end),
+            Self::Prefix(_) => Bound::Unbounded,
         }
     }
 }
@@ -96,7 +105,7 @@ impl Segment {
     pub(crate) fn first_after(
         &self,
         lower: Bound<&[u8]>,
-        end: &End<'_>,
+        end: &End,
         seq: u64,
         limit: Option<&[u8]>,
     ) -> Option<(Bytes, Option<Bytes>)> {
@@ -120,7 +129,7 @@ impl Segment {
         &self,
         start: &[u8],
         upper: Bound<&[u8]>,
-        end: &End<'_>,
+        end: &End,
         seq: u64,
         limit: Option<&[u8]>,
     ) -> Option<(Bytes, Option<Bytes>)> {
@@ -582,7 +591,7 @@ mod tests {
         assert_eq!(segment.get(b"a", 5), Some(Some(Bytes::from("two"))));
         assert_eq!(segment.get(b"b", 9), Some(None));
         let lower = Bound::Excluded(&b"a"[..]);
-        let end = End::Prefix(b"");
+        let end = End::Prefix(vec![]);
         assert_eq!(
             segment.first_after(lower, &end, 4, None),
             Some((Bytes::from("b"), Some(Bytes::from("x"))))
