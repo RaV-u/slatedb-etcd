@@ -229,6 +229,7 @@ jobs:
       # The service-tests job runs the tests that build without tags. Skip them here.
       - name: Check the imported upstream etcd suites
         run: |
+          python3 scripts/test_compat.py
           python3 scripts/check-compat.py --tags upstream --tagged-only --all-capabilities \
             --output results/ci/etcd-upstream.json
       - name: Save upstream compatibility report

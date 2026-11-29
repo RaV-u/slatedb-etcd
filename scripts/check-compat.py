@@ -15,14 +15,38 @@ from reporting import write_report
 from rustfs_fixture import shared_store
 
 
-def untagged_tests(directory):
-    """Return the test names of the packages in `directory` that build without tags."""
-    output = subprocess.check_output(["go", "test", "-mod=readonly", "-list", ".", "./..."],
-                                     cwd=directory, text=True)
-    names = sorted(set(re.findall(r"^((?:Test|Fuzz|Benchmark|Example)\w*)$", output, re.M)))
+def package_tests(directory, tags=""):
+    """Return the test names of each package in `directory` that builds with `tags`."""
+    command = ["go", "test", "-mod=readonly", "-list", "."]
+    if tags:
+        command += ["-tags", tags]
+    output = subprocess.check_output(command + ["./..."], cwd=directory, text=True)
+    packages, names = {}, set()
+    for line in output.splitlines():
+        if re.fullmatch(r"(?:Test|Fuzz|Benchmark|Example)\w*", line):
+            names.add(line)
+        elif line.startswith(("ok ", "? ")):
+            packages[line.split()[1]] = names
+            names = set()
+    return packages
+
+
+def untagged_skip(directory, tags):
+    """Return a -skip expression for the tests that also build without `tags`.
+
+    `go test -skip` matches names in every package. A name that builds without tags in one
+    package and only with tags in another would skip the tagged test too, so it is an error.
+    """
+    untagged, tagged = package_tests(directory), package_tests(directory, tags)
+    names = set().union(*untagged.values())
     if not names:
         raise SystemExit(f"No untagged tests found in {directory}")
-    return names
+    collisions = sorted(f"{package}.{name}" for package, tests in tagged.items()
+                        for name in tests & names - untagged.get(package, set()))
+    if collisions:
+        raise SystemExit("A tagged test shares its name with an untagged test of another "
+                         "package, so --tagged-only would skip it: " + ", ".join(collisions))
+    return "^(" + "|".join(sorted(names)) + ")$"
 
 
 def main():
@@ -48,7 +72,7 @@ def main():
     if args.run:
         command += ["-run", args.run]
     if args.tagged_only:
-        command += ["-skip", "^(" + "|".join(untagged_tests(root / "tests" / args.suite)) + ")$"]
+        command += ["-skip", untagged_skip(root / "tests" / args.suite, args.tags)]
     command += ["./..."]
     log = root / "tmp/test-results" / (args.output.stem + ".jsonl")
     log.parent.mkdir(parents=True, exist_ok=True)
