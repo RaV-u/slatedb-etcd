@@ -1,147 +1,194 @@
-# SlateDB etcd service
+# slatedb-etcd
+
+**An etcd v3 compatible server that keeps one copy of its state in S3.**
+Existing etcd clients work without change. Followers recover from a shared checkpoint, so they
+copy no data. The server is written in Rust with `raft-rs`, `raft-engine`, and SlateDB.
 
 > [!WARNING]
-> **Early development.** This project changes fast. It gives no compatibility guarantee: APIs,
-> flags, configuration, on-disk and S3 formats, and backup formats can change in any release
-> without a migration path. Do not use it for data that you cannot rebuild.
+> **Early development.** APIs, flags, and on-disk, S3, and backup formats can change in any
+> release without a migration path. Do not use it for data that you cannot rebuild.
 
-An experimental etcd v3 compatible service built with Raft and SlateDB.
-Each replica uses `raft-rs` for consensus, `raft-engine` for durable logs, and SlateDB for state.
-SlateDB's native WAL is disabled. Raft protects acknowledged writes.
+```mermaid
+flowchart LR
+    client["etcd clients<br/>(etcdctl, Go client, Kubernetes)"]
+    subgraph cluster["slatedb-etcd cluster"]
+        leader["Leader<br/>Raft log on local disk"]
+        f1["Follower<br/>Raft log on local disk"]
+        f2["Follower<br/>Raft log on local disk"]
+    end
+    s3[("S3-compatible store<br/>one SlateDB for the cluster")]
+    client -- "etcd v3 gRPC" --> leader
+    client -- "etcd v3 gRPC" --> f1
+    leader -- "Raft entries" --> f1
+    leader -- "Raft entries" --> f2
+    leader -- "writes SSTs and checkpoints" --> s3
+    f1 -. "reads checkpoints" .-> s3
+    f2 -. "reads checkpoints" .-> s3
+```
 
-The service has one Raft group, a configurable voter set, and one optional learner.
-It exposes etcd v3 gRPC APIs to the official etcd client.
-Each replica owns an independent local or S3 object namespace and manifest.
+A write commits when a quorum of members makes it durable in their local Raft logs. It does not
+wait for an S3 upload. The leader writes the state to S3 in the background. Each member reads a
+checkpoint of that state, under an in-memory overlay of newer writes.
 
-**Status:** experimental research software. It is not a supported Kubernetes backend or a complete
-etcd replacement. S3 storage and remote mutual TLS are available for controlled validation.
-See [remote storage](docs/remote-storage.md) for ownership, recovery, and deployment limits.
+## Why use it
 
-## Why evaluate SlateDB etcd?
-
-Operators can move key-value data to S3 and recover write capacity without defragmenting a member.
-
-| Operator task | etcd | SlateDB etcd |
+| Task | etcd | slatedb-etcd |
 | --- | --- | --- |
-| Size storage | Keep a bbolt database on each member's disk | Keep one shared copy of state in S3 |
-| Free quota after NOSPACE | Compact history and defragment the database | Delete and compact |
-| Recover a follower | Stream a snapshot from the leader | Open a shared checkpoint, with no copy |
-| Embed a member | Use the Go embed package | Use the Rust API on your Tokio runtime |
+| Size storage | A bbolt database on each member's disk | One shared copy of state in S3 |
+| Free quota after NOSPACE | Compact, defragment each member, disarm | Delete, compact, disarm |
+| Recover a follower | Stream a snapshot from the leader | Open a shared checkpoint, no copy |
+| Embed a member | The Go embed package | The Rust API on your Tokio runtime |
 
-The [Rust embedding API](docs/embedding.md) lets an application manage its own member while it
-serves existing etcd v3 clients.
-
-Operators size the S3 data store separately from each member's local Raft log.
-A normal write commits to a quorum of durable logs without waiting for an S3 upload.
-The leader writes one copy of the state. Each member reads checkpoints of it, so a follower
-recovers with no data copy.
-See [remote storage](docs/remote-storage.md) and [shared state](docs/shared-state-guide.md).
-
-After a NOSPACE alarm, etcd counts unused pages in the database file toward its quota.
-Defragmentation shrinks that file and blocks reads and writes on the member while it runs.
-SlateDB etcd counts logical bytes. Delete unneeded keys and compact old revisions until usage falls
-below quota, then disarm the alarm to resume writes. Physical space reclamation can happen later.
-See [etcd maintenance][etcd-maintenance] and [SlateDB etcd administration](docs/administration.md).
-
-Both services use one Raft write leader and default to a 2 GiB backend quota.
-Use `--quota-backend-bytes` to change the quota. When sizing SlateDB etcd, allow memory for an index
-that grows with the live key count. Native backup and restore stream the image with bounded memory.
-The image has no size limit, but each row has a 64 MiB limit.
+etcd counts unused pages of its database file toward the quota. Defragmentation blocks the member
+while it runs. slatedb-etcd counts logical bytes, so it needs no defragmentation. Delete keys and
+compact until usage is below quota, then disarm the alarm to resume writes.
 See [administration](docs/administration.md#maintenance-and-storage).
 
-[etcd-maintenance]: https://etcd.io/docs/v3.6/op-guide/maintenance/
+## Try it in five minutes
 
-## Start here
+You need Docker with Compose. This starts three members and a [RustFS][rustfs] object store:
 
-See the [quick start](docs/getting-started.md) for prerequisites, a single node, and a three-node
-cluster. The [documentation index](docs/README.md) links all guides.
+```sh
+git clone https://github.com/slatedb/slatedb-etcd.git
+cd slatedb-etcd
+docker compose up -d
+docker compose exec member-1 etcdctl endpoint health
+docker compose exec member-1 etcdctl put hello world
+docker compose exec member-2 etcdctl get hello
+```
 
-With Rust 1.91.1, a C/C++ toolchain, and a compatible protobuf compiler installed:
+Compose pulls the `ghcr.io/slatedb/slatedb-etcd:main` image. If it cannot, it builds the image
+from source, which takes about ten minutes. Stop one member and the cluster still serves writes:
+
+```sh
+docker compose stop member-3
+docker compose exec member-1 etcdctl put still working
+docker compose start member-3
+docker compose exec member-3 etcdctl get still
+```
+
+Remove the cluster and its data with `docker compose down -v`.
+The demo has no TLS or authentication and runs on one host.
+
+[rustfs]: https://github.com/rustfs/rustfs
+
+### Run Kubernetes on it
+
+The `kubernetes` profile starts [k3s][k3s] with the three members as its datastore:
+
+```sh
+docker compose --profile kubernetes up -d
+docker compose exec k3s kubectl get nodes
+```
+
+`kubectl` runs inside the k3s container, so the demo opens no host port.
+
+See [Kubernetes status](#kubernetes) for what we test and what is missing.
+
+[k3s]: https://k3s.io
+
+## Build from source
+
+The [quick start](docs/getting-started.md) has the prerequisites, the RustFS fixture, and one-
+and three-member clusters. In short, with Rust 1.91.1, a C/C++ toolchain, and `protoc`:
 
 ```sh
 scripts/cargo.sh build --locked --release
-mkdir -p tmp/demo
-target/release/slatedb-etcd \
-  --id 1 --listen 127.0.0.1:7001 --peer 1=127.0.0.1:7001 \
-  --dir tmp/demo/node-1 --cluster-id demo
+python3 scripts/rustfs_fixture.py --env-file tmp/rustfs.env   # keep this terminal open
 ```
 
-Keep that terminal open. In another terminal, use etcdctl v3.6.5:
+In a second terminal:
 
 ```sh
-etcdctl --endpoints=http://127.0.0.1:7001 put hello world
-etcdctl --endpoints=http://127.0.0.1:7001 get hello
+. tmp/rustfs.env
+target/release/slatedb-etcd \
+  --id 1 --listen 127.0.0.1:7001 --peer 1=127.0.0.1:7001 \
+  --dir tmp/demo/node-1 --cluster-id demo \
+  --s3-bucket "$SLATEDB_S3_TEST_BUCKET" \
+  --s3-endpoint "$SLATEDB_S3_TEST_ENDPOINT" --s3-allow-http
 ```
 
-The quick start includes a reproducible etcdctl build command.
-This plaintext example has no authentication. Use the [administration guide](docs/administration.md)
-for Auth and separate TLS client and peer listeners.
+Every cluster needs an S3-compatible store, also a single member. Use AWS S3 or another
+S3-compatible service in place of RustFS. See [remote storage](docs/remote-storage.md).
 
-## Current capabilities
+## Status
+
+### What works
 
 | Area | Implemented behavior |
 | --- | --- |
-| Embedding | Rust configuration, startup, quorum readiness, shutdown, and generated gRPC clients |
 | KV and Txn | Binary data, MVCC, historical reads, nested transactions, and Safe ReadIndex |
 | Watch and Lease | Durable event replay, progress, fragments, keepalive, expiry, and recovery |
 | Auth | Users, roles, range grants, bcrypt passwords, simple tokens, and RS256 JWT |
 | Cluster | Learner join, catch-up, promotion, member changes, and leader transfer |
 | Maintenance | Status, health, HashKV, alarms, native backups, restore, and defragmentation |
 | Transport | Client TLS, peer TLS, mutual authentication, and certificate identity |
-| Storage | Physical Compact, background snapshots, separate apply, and bounded log pools |
-| Shared state | Prototype: one SlateDB in S3 for the cluster, written by the leader |
+| Storage | One shared SlateDB in S3, written by the leader; local SST disk cache |
+| Embedding | Rust configuration, startup, quorum readiness, shutdown, and gRPC clients |
 
-Native backups and the deprecated backend Hash differ from etcd bbolt.
-Use the native restore flag, not `etcdutl`. Binary Downgrade returns Unimplemented.
-Lease remaining TTL is not checkpointed.
-Large scans and native backups still need memory controls.
-Raft snapshots name a checkpoint of the shared SlateDB.
-See [shared state](docs/shared-state.md).
-See [compatibility results and limits](COMPATIBILITY.md) before choosing a workload.
+### Known limits
 
-## Verification
+- Native backups differ from etcd bbolt snapshots. Use the native restore flag, not `etcdutl`.
+- Binary Downgrade returns Unimplemented. Lease remaining TTL is not checkpointed.
+- Large scans do not have a memory limit yet. Native backups stream with bounded memory, and
+  each row has a 64 MiB limit.
+- A lost S3 object affects every member, because the members share one copy of the state.
+- Tests ran on one host and on three local virtual machines, not on independent physical hosts.
 
-The project compares the real service with etcd v3.6.5 and the unchanged official Go client.
-The imported common suite covers single-voter, three-voter, client TLS, and peer TLS configurations.
-The administration milestone passed 387 leaf cases with no failures or skips.
+See [compatibility results and limits](COMPATIBILITY.md) before you choose a workload.
 
-Process fault histories run through the original etcd model, Knossos, and Elle.
-DST controls message delivery, logical Raft time, log execution, and apply completion.
-These checks do not reproduce every etcd or Jepsen test environment.
+### Kubernetes
+
+Kubernetes is not a supported backend yet. The compose profile runs k3s on slatedb-etcd for
+evaluation. CI runs selected original Kubernetes storage tests against both slatedb-etcd and
+etcd. See [Kubernetes results](results/kubernetes/README.md) for the cases that pass and fail.
+
+### Performance
+
+We compared it with etcd v3.6.5 on one 4-core Linux host, with RustFS on the same disk.
+49 of 60 cases reach 95% of etcd throughput or more. Small reads and writes run at 1.0x to 1.8x.
+The weak cases:
+
+| Case | slatedb-etcd / etcd |
+| --- | --- |
+| Random reads of 1M keys | 0.40x to 0.45x |
+| Puts of 4 KiB to 64 KiB values | 0.47x to 0.63x |
+| Puts of 64 KiB values | 10% of requests rejected: "too many pending requests" |
+| Watch catch-up | 0.71x to 0.75x |
+| Linearizable reads, three members, one client | 0.75x |
+
+The full report and its method are in [etcd comparison](results/performance/etcd-comparison.md).
+Real S3 adds latency that this local test does not measure.
+
+## How we test
+
+- The unchanged official Go client and 387 imported etcd v3.6.5 cases run against the service.
+- Process fault histories go through the etcd model, Knossos, and Elle.
+- A deterministic simulation controls message delivery, Raft time, and log and apply completion.
+- CI also runs formatting, Clippy, fuzzing, and secret and link checks on each pull request.
+
 See [test commands](tests/README.md) and the [upstream audit](tests/upstream/README.md).
 
-```sh
-scripts/cargo.sh test --locked
-python3 scripts/check-compat.py --output tmp/test-results/compatibility.json
-python3 scripts/check-dst.py --seeds 1,2,42,58,70 --output tmp/test-results/dst.json
-```
+## Contribute
 
-CI runs formatting, Clippy, Rust tests, compatibility, faults, Jepsen controls, and bounded fuzzing.
-It also checks documentation links and scans current files and fetched Git history for secrets.
-Raw logs and generated data stay outside tracked reports.
+We welcome contributions. Start with [CONTRIBUTING.md](CONTRIBUTING.md), then pick an issue
+labelled [good first issue][gfi] or [help wanted][hw]. The [roadmap](ROADMAP.md) lists the larger
+work. Ask questions in [Discussions][discussions].
 
-## Project guides
+[gfi]: https://github.com/slatedb/slatedb-etcd/labels/good%20first%20issue
+[hw]: https://github.com/slatedb/slatedb-etcd/labels/help%20wanted
+[discussions]: https://github.com/slatedb/slatedb-etcd/discussions
 
-- [Architecture and roadmap](docs/architecture.md): storage rules, execution, and future phases.
-- [Rust embedding](docs/embedding.md): run a member inside an existing application.
-- [Configuration](docs/configuration.md): all server flags and their defaults.
-- [Administration](docs/administration.md): authentication, TLS, membership, and backup restore.
-- [Operations](docs/operations.md): health, shutdown, disk use, and recovery diagnosis.
-- [Implementation notes](docs/internals.md): current MVCC, Watch, Lease, and log behavior.
-- [Diagnostic APIs](docs/diagnostics.md): trusted local controls and fault injection.
-- [Benchmarks](docs/benchmarks.md): gRPC comparisons, resource measurements, and limits.
-- [etcd comparison](results/performance/etcd-comparison.md): 60 cases against etcd v3.6.5 on Linux.
-- [Native macOS results](results/performance/macos.md): one member and three local processes.
-- [Linux read and apply results](results/performance/linux-batch-apply.md): refactor and CPU costs.
-- [Contributing](CONTRIBUTING.md): repository layout, checks, and upstream test imports.
-- [Security](SECURITY.md): trust boundaries and private issue reporting.
+## Documentation
 
-The next work is independent-host fault validation, bounded state scans and snapshots,
-and lease TTL checkpoints. The architecture document defines the phase exit criteria.
+- [Quick start](docs/getting-started.md) and [documentation index](docs/README.md)
+- [Architecture](docs/architecture.md) and [shared state design](docs/shared-state.md)
+- [Configuration](docs/configuration.md), [administration](docs/administration.md), and
+  [operations](docs/operations.md)
+- [Rust embedding](docs/embedding.md) and [benchmarks](docs/benchmarks.md)
+- [Security](SECURITY.md): trust boundaries and private issue reporting
 
-## License and provenance
+## License
 
-The repository uses [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for upstream attribution.
+[Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for upstream attribution.
 Protocol definitions and imported tests come from etcd v3.6.5.
-[Historical results](RESULTS.md) record the original experiment; they are not current performance
-claims.

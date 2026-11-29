@@ -83,8 +83,8 @@ Cloud deployments need their own polling and cost policy.
 The `durable_applied_index` status field is the last observed explicit flush boundary. Automatic
 SlateDB flushes can advance storage beyond it. `snapshot_index` is the durable log GC boundary.
 
-Each replica owns an independent object-store directory and manifest. The PoC does not let three
-writers share a manifest. A shared SST design needs a separate ownership and reference-GC protocol.
+The cluster shares one SlateDB in the object store. Only the leader writes it. See
+[shared state](shared-state.md) for ownership, fencing, and deletion.
 
 ## Raft and apply execution
 

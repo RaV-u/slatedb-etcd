@@ -1,0 +1,11 @@
+# Send only the build inputs to the Docker daemon.
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!rust-toolchain.toml
+!proto/
+!src/
+!examples/
+!tests/*.rs
+!tests/common/

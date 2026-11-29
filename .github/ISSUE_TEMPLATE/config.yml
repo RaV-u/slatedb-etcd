@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Question
+    url: https://github.com/slatedb/slatedb-etcd/discussions
+    about: Ask questions and share ideas in Discussions.
+  - name: Security issue
+    url: https://github.com/slatedb/slatedb-etcd/security/advisories/new
+    about: Report a vulnerability in private. Do not open a public issue.

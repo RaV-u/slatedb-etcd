@@ -1,0 +1,100 @@
+# A local three-member cluster on one RustFS object store. Start it with `docker compose up -d`.
+# This demo has no TLS or authentication. Do not use it for data that you need to keep.
+#
+# All containers share the network namespace of the `rustfs` container. Without TLS, members
+# accept only loopback connections, so they reach each other and RustFS over 127.0.0.1.
+
+x-member: &member
+  image: ${SLATEDB_ETCD_IMAGE:-ghcr.io/slatedb/slatedb-etcd:main}
+  build: .
+  network_mode: service:rustfs
+  restart: unless-stopped
+  depends_on:
+    bucket:
+      condition: service_completed_successfully
+  environment:
+    AWS_ACCESS_KEY_ID: slatedb-demo
+    AWS_SECRET_ACCESS_KEY: slatedb-demo-secret
+    AWS_EC2_METADATA_DISABLED: "true"
+    ETCDCTL_ENDPOINTS: 127.0.0.1:2379,127.0.0.1:2381,127.0.0.1:2383
+    MEMBER_FLAGS: >-
+      --peer 1=127.0.0.1:2379 --peer 2=127.0.0.1:2381 --peer 3=127.0.0.1:2383
+      --cluster-id compose-demo --dir /data
+      --s3-bucket slatedb-etcd --s3-endpoint http://127.0.0.1:9000 --s3-allow-http
+  entrypoint:
+    - /bin/sh
+    - -c
+    - exec slatedb-etcd --id "$$0" --listen "127.0.0.1:$$1" $$MEMBER_FLAGS
+
+services:
+  rustfs:
+    image: rustfs/rustfs:1.0.6
+    environment:
+      RUSTFS_ACCESS_KEY: slatedb-demo
+      RUSTFS_SECRET_KEY: slatedb-demo-secret
+      RUSTFS_CONSOLE_ENABLE: "false"
+    volumes:
+      - rustfs:/data
+
+  # Create the bucket once. curl signs the request with the RustFS credentials.
+  bucket:
+    image: curlimages/curl:8.17.0
+    network_mode: service:rustfs
+    depends_on: [rustfs]
+    environment:
+      AWS_ACCESS_KEY_ID: slatedb-demo
+      AWS_SECRET_ACCESS_KEY: slatedb-demo-secret
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        auth="$$AWS_ACCESS_KEY_ID:$$AWS_SECRET_ACCESS_KEY"
+        for attempt in $$(seq 1 60); do
+          status=$$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+            --aws-sigv4 aws:amz:us-east-1:s3 --user "$$auth" \
+            http://127.0.0.1:9000/slatedb-etcd)
+          case "$$status" in 200|409) exit 0 ;; esac
+          sleep 1
+        done
+        echo "RustFS did not create the bucket: HTTP $$status" >&2
+        exit 1
+
+  member-1:
+    <<: *member
+    command: ["1", "2379"]
+    volumes: [member-1:/data]
+
+  member-2:
+    <<: *member
+    command: ["2", "2381"]
+    volumes: [member-2:/data]
+
+  member-3:
+    <<: *member
+    command: ["3", "2383"]
+    volumes: [member-3:/data]
+
+  # Optional: run Kubernetes (k3s) with this cluster as its datastore.
+  # Start it with `docker compose --profile kubernetes up -d`.
+  k3s:
+    profiles: [kubernetes]
+    image: rancher/k3s:v1.34.1-k3s1
+    network_mode: service:rustfs
+    privileged: true
+    restart: unless-stopped
+    depends_on: [member-1, member-2, member-3]
+    tmpfs: [/run, /var/run]
+    command:
+      - server
+      - --datastore-endpoint=http://127.0.0.1:2379,http://127.0.0.1:2381,http://127.0.0.1:2383
+      - --disable=traefik
+    environment:
+      K3S_TOKEN: slatedb-demo
+    volumes:
+      - k3s:/var/lib/rancher/k3s
+
+volumes:
+  k3s:
+  rustfs:
+  member-1:
+  member-2:
+  member-3:

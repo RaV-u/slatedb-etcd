@@ -1,9 +1,9 @@
 name: Full etcd suites
 
+# This workflow measures the gap to etcd. The service fails etcd-only cases, for example v2 and WAL
+# file checks, so the workflow runs only on request. CI on each pull request is the gate.
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '17 3 * * 0'
 
 permissions:
   contents: read
