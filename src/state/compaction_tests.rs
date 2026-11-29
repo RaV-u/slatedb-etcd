@@ -7,6 +7,7 @@ use crate::maintenance::HASH;
 use crate::proto::etcdserverpb::request_op::Request as Op;
 use crate::proto::etcdserverpb::*;
 use crate::random::Random;
+use crate::state::shared::tests::{delete, put};
 use prost::Message;
 
 /// The former apply path. It removes all obsolete rows in one batch.
@@ -115,26 +116,6 @@ async fn count(state: &StateMachine, prefix: &[u8]) -> usize {
         count += 1;
     }
     count
-}
-
-fn put(key: &str, value: &str) -> RequestOp {
-    RequestOp {
-        request: Some(Op::RequestPut(PutRequest {
-            key: key.as_bytes().to_vec(),
-            value: value.as_bytes().to_vec(),
-            ..Default::default()
-        })),
-    }
-}
-
-fn delete(key: &str, end: &str) -> RequestOp {
-    RequestOp {
-        request: Some(Op::RequestDeleteRange(DeleteRangeRequest {
-            key: key.as_bytes().to_vec(),
-            range_end: end.as_bytes().to_vec(),
-            ..Default::default()
-        })),
-    }
 }
 
 fn range(revision: i64) -> RequestOp {

@@ -5,6 +5,7 @@ use crate::lease::LeaseCommand as Lease;
 use crate::proto::etcdserverpb::request_op::Request as Op;
 use crate::proto::etcdserverpb::*;
 use crate::random::Random;
+use crate::state::shared::tests::delete;
 
 const KEYS: [&[u8]; 6] = [b"a", b"b", b"c", b"d", b"e", b"f"];
 
@@ -32,16 +33,6 @@ fn put(key: Vec<u8>, value: u64, lease: i64) -> RequestOp {
     }
 }
 
-fn delete(key: Vec<u8>, range_end: Vec<u8>) -> RequestOp {
-    RequestOp {
-        request: Some(Op::RequestDeleteRange(DeleteRangeRequest {
-            key,
-            range_end,
-            ..Default::default()
-        })),
-    }
-}
-
 fn get(key: Vec<u8>, revision: i64) -> RequestOp {
     RequestOp {
         request: Some(Op::RequestRange(RangeRequest {
@@ -64,7 +55,7 @@ fn txn(random: &mut Random) -> RequestOp {
                 ..Default::default()
             }],
             success: vec![put(key(random), random.next(1000), 0), get(target, 0)],
-            failure: vec![delete(key(random), vec![]), get(key(random), 0)],
+            failure: vec![delete(&key(random), b""), get(key(random), 0)],
         })),
     }
 }
@@ -125,12 +116,12 @@ async fn write(state: &mut StateMachine, random: &mut Random, lease: &mut i64) {
         }
         5 => {
             state
-                .apply_etcd(index, &delete(key(random), vec![]))
+                .apply_etcd(index, &delete(&key(random), b""))
                 .await
                 .unwrap();
         }
         6 => {
-            let request = delete(b"b".to_vec(), b"e".to_vec());
+            let request = delete(b"b", b"e");
             state.apply_etcd(index, &request).await.unwrap();
         }
         7 | 8 => {

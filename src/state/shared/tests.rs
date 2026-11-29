@@ -27,21 +27,31 @@ pub(in crate::state) async fn open_shared(store: Arc<dyn ObjectStore>) -> StateM
         .unwrap()
 }
 
-pub(crate) fn put(key: &str, value: &str) -> RequestOp {
+/// A Put of `value` at `key`.
+pub(crate) fn put<K, V>(key: &K, value: &V) -> RequestOp
+where
+    K: AsRef<[u8]> + ?Sized,
+    V: AsRef<[u8]> + ?Sized,
+{
     RequestOp {
         request: Some(Op::RequestPut(PutRequest {
-            key: key.as_bytes().to_vec(),
-            value: value.as_bytes().to_vec(),
+            key: key.as_ref().to_vec(),
+            value: value.as_ref().to_vec(),
             ..Default::default()
         })),
     }
 }
 
-pub(in crate::state) fn delete(key: &str, end: &str) -> RequestOp {
+/// A DeleteRange of `[key, end)`. An empty `end` deletes `key` only.
+pub(crate) fn delete<K, E>(key: &K, end: &E) -> RequestOp
+where
+    K: AsRef<[u8]> + ?Sized,
+    E: AsRef<[u8]> + ?Sized,
+{
     RequestOp {
         request: Some(Op::RequestDeleteRange(DeleteRangeRequest {
-            key: key.as_bytes().to_vec(),
-            range_end: end.as_bytes().to_vec(),
+            key: key.as_ref().to_vec(),
+            range_end: end.as_ref().to_vec(),
             ..Default::default()
         })),
     }

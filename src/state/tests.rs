@@ -2,16 +2,7 @@ use super::*;
 use crate::proto::etcdserverpb::request_op::Request as Op;
 use crate::proto::etcdserverpb::response_op::Response as Resp;
 use crate::proto::etcdserverpb::{DeleteRangeRequest, PutRequest, RangeRequest};
-
-fn put(key: &[u8], value: &[u8]) -> RequestOp {
-    RequestOp {
-        request: Some(Op::RequestPut(PutRequest {
-            key: key.to_vec(),
-            value: value.to_vec(),
-            ..Default::default()
-        })),
-    }
-}
+use crate::state::shared::tests::put;
 
 async fn read(state: &StateMachine, key: &[u8], revision: i64) -> Outcome {
     state

@@ -5,6 +5,7 @@ use crate::lease::{LeaseCommand, LeaseReply};
 use crate::proto::etcdserverpb::request_op::Request as Op;
 use crate::proto::etcdserverpb::*;
 use crate::random::Random;
+use crate::state::shared::tests::delete;
 
 fn put(key: &[u8], value: &[u8], lease: i64) -> RequestOp {
     RequestOp {
@@ -23,16 +24,6 @@ fn keep_lease(key: &[u8], value: &[u8]) -> RequestOp {
             key: key.to_vec(),
             value: value.to_vec(),
             ignore_lease: true,
-            ..Default::default()
-        })),
-    }
-}
-
-fn delete(key: &[u8], end: &[u8]) -> RequestOp {
-    RequestOp {
-        request: Some(Op::RequestDeleteRange(DeleteRangeRequest {
-            key: key.to_vec(),
-            range_end: end.to_vec(),
             ..Default::default()
         })),
     }
