@@ -55,7 +55,7 @@ jwt,pub-key=/path/public.pem,priv-key=/path/private.pem,sign-method=RS256,ttl=30
 Auth starts disabled. Configure users and roles through the official Auth API before enabling it.
 All members must use the same JWT key pair and token settings.
 The default simple-token lifetime is 300 seconds. Auth changes invalidate existing tokens.
-Certificates are read at startup. Automatic generation and certificate reload are unsupported.
+Certificates are read at startup. Certificate reload is unsupported.
 Keep client and peer trust roots separate. See [security](../SECURITY.md).
 
 ## Monitoring
@@ -97,10 +97,12 @@ For example, use `--watch-progress-notify-interval=200ms` for the upstream clien
 | `--log-term-bytes` | 1048576 | Budget for compressed term metadata. |
 | `--state-block-cache-bytes` | 67108864 | Weight budget for cached SST data blocks. |
 | `--state-meta-cache-bytes` | 67108864 | Budget for cached SST indexes, filters, and stats. |
+| `--state-row-cache-bytes` | 67108864 | Rows of linearizable point reads. Zero disables it. |
 | `--state-disk-cache-bytes` | 8589934592 | Local SST disk cache budget. Zero disables it. |
 
 The read budget must hold one maximum entry. An encoded entry cannot exceed 8 MiB.
-The two state cache budgets add up to 128 MiB by default. Each must be positive.
+The three memory caches of the state add up to 192 MiB by default. The block and metadata budgets
+must be positive. The row cache skips rows above 4 KiB.
 Keep the metadata budget above total SST metadata. With 32-byte keys and 256-byte values,
 metadata is about 2% of live SST data.
 

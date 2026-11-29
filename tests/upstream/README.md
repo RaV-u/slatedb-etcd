@@ -41,7 +41,9 @@ The [JWT patch](jwt-fixture.patch) selects temporary RSA keys instead of committ
 
 The adapter runs all imported capability tests. It covers single-voter and three-voter clusters,
 client TLS, and peer TLS. TLS fixtures use fresh certificates and independent client and peer CAs.
-Automatic certificate generation and mixed etcd binary versions are not implemented.
+The adapter gives AutoTLS cases explicit certificates. The upstream `common` process run tests
+the server's own AutoTLS: CI requires its 73 [AutoTLS subtests](autotls-cases.txt) to pass.
+Mixed etcd binary versions are not implemented.
 
 Reports retain all skip records. Parent tests can pass while their children skip.
 Use `leaf_counts` for case counts and `passed` for the complete process outcome.

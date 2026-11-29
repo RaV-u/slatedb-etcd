@@ -245,7 +245,8 @@ does not poll (SlateDB `db_reader.rs:53-75`).
 - **Background planner:** the compaction planner reads a view that `plan_compaction` pins
   when the plan starts (`state/compaction.rs:379-383`). Apply continues meanwhile.
 - **Caches:** all readers of a member share one SlateDB `DbCache`, so a base switch keeps cached
-  blocks. A member has no local disk cache.
+  blocks. The writer and all readers of a member also read SSTs through one local disk cache.
+  The CLI default is 8 GiB. See [configuration](configuration.md#storage-and-log-memory).
 
 The key index, quota counter, lease table, Auth, alarms, members, and Watch capture keep their
 apply-time updates. They do not depend on SlateDB writes.

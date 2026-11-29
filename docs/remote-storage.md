@@ -54,7 +54,8 @@ Backpressure can eventually stop writes during a long outage. This is not an ava
 for an unavailable object service.
 
 A checkpoint cannot publish or reclaim its covered Raft log before its required object work
-completes. A terminal checkpoint error stops the node. Its durable log remains the recovery source.
+completes. A storage error fails only that checkpoint, and the next one starts after 1 s. The
+durable log remains the recovery source. See [read faults](shared-state.md#read-faults).
 
 ## Remote listeners
 

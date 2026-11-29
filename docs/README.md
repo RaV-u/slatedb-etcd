@@ -27,5 +27,4 @@ Commands use the repository root unless a guide states otherwise.
 | Report a security issue | [Security policy](../SECURITY.md) |
 | Review the public release audit | [Publication review](publication.md) |
 
-The architecture separates current behavior from target behavior.
 Historical benchmark results describe older binaries. Each retained report records its scope.

@@ -14,7 +14,7 @@ The partition, delay, and log fault routes exist only when the member starts wit
 | `POST /raft` | Internal Raft messages; use the service transport, not a manual request |
 | `GET /status` | Local identity, role, apply progress, queues, and memory counters |
 | `GET /debug/log-stats` | Read current Raft file names and sizes on the log worker |
-| `POST /checkpoint` | Build and persist a complete pinned state image |
+| `POST /checkpoint` | Wait until the member's base checkpoint covers the commit index |
 | `GET /debug/value?key=KEY` | Read local diagnostic data without a quorum barrier |
 | `POST /debug/partition` | Drop traffic to the listed peer IDs in both directions |
 | `POST /debug/snapshot-delay` | Delay background snapshot construction |
@@ -41,7 +41,7 @@ NODE_ID=1
 target/release/slatedb-etcd \
   --id "$NODE_ID" --listen "127.0.0.1:700$NODE_ID" \
   --peer 1=127.0.0.1:7001 --peer 2=127.0.0.1:7002 --peer 3=127.0.0.1:7003 \
-  --dir "tmp/raft-poc/node-$NODE_ID" --cluster-id demo --snapshot-every 1000 \
+  --dir "tmp/manual/node-$NODE_ID" --cluster-id demo --snapshot-every 1000 \
   --s3-bucket "$SLATEDB_S3_TEST_BUCKET" \
   --s3-endpoint "$SLATEDB_S3_TEST_ENDPOINT" --s3-allow-http
 ```

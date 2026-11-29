@@ -3,7 +3,6 @@
 This document defines the storage contract, execution model, and project roadmap.
 The current service separates Raft, log I/O, state apply, and pinned KV reads.
 It groups ordinary Put entries and stores KV logs, history, and Watch journals as protobuf.
-Sections marked as targets describe work that is not implemented yet.
 See [module boundaries](modules.md) for the code map and change rules.
 
 ## Purpose and scope
@@ -39,11 +38,11 @@ flowchart TB
     Leader <-->|Raft messages| FollowerB[Follower B]
     Leader <-->|Raft messages| FollowerC[Follower C]
     Leader --> LogA[Local raft-engine]
-    Leader --> StateA[SlateDB state machine]
     FollowerB --> LogB[Local raft-engine]
-    FollowerB --> StateB[SlateDB state machine]
     FollowerC --> LogC[Local raft-engine]
-    FollowerC --> StateC[SlateDB state machine]
+    Leader -->|writes| State[One shared SlateDB in S3]
+    State -.->|checkpoints| FollowerB
+    State -.->|checkpoints| FollowerC
 ```
 
 Each replica runs the same components. A follower forwards operations that require the leader.
@@ -98,7 +97,7 @@ metadata. A restore starts in term 1 at the copied row count plus one.
 
 ## Durability and ordering contract
 
-The service must preserve these rules across every implementation phase:
+The service must preserve these rules:
 
 1. Persist terms, votes, and entries before sending dependent vote or append acknowledgements.
 2. Apply only the committed entries that Raft delivered through Ready. Raft delivers them only
@@ -562,7 +561,8 @@ matching counter and compares the two. A release build uses a matching, complete
 Snapshot replacement uses the same batch path.
 Snapshot import accepts only the current format, version 4.
 Each member caches immutable SST data in two weighted Moka caches. Each has 64 MiB by default.
-One holds data blocks. The other holds SST indexes, filters, and stats.
+One holds data blocks. The other holds SST indexes, filters, and stats. A third 64 MiB cache
+holds current rows for linearizable point reads, and a local disk cache holds SST parts.
 Moka admits an entry only if it is more frequent than all entries it would evict together.
 A shared cache full of 4 KiB blocks thus rejects every multi-MiB SST index.
 These budgets are separate from Raft log memory. They have no time-based expiry.
