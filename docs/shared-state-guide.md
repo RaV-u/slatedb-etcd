@@ -77,8 +77,7 @@ store ID <new ID>: the store was replaced. Use the original store, or a new data
 
 ## Credentials and access
 
-These rules follow the accepted design decision: all voters of one trusted cluster share write
-access.
+All voters of one trusted cluster share write access.
 
 - Give each voter read and write access to `shared/`. Any voter can become the leader and the
   writer.
@@ -184,6 +183,7 @@ clocks synchronized with NTP, also on the host of a snapshot restore. See
 | Native backup | Streams the member's view. See [backups](shared-state.md#backups) |
 | `--restore-snapshot` | Seeds a new shared cluster at the copied row count plus one |
 | MoveLeader | Requests a checkpoint first, then transfers the lead within 3 s |
+| Alarms and quota | Cluster-wide. Every member applies the same counter and quota |
 
 Defragment flushes the writer and compacts every SST into one sorted run. The leader then
 publishes a new checkpoint, also at an unchanged index, and announces it. Each member switches

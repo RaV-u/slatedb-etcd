@@ -1,24 +1,17 @@
 # Shared state: one writer and read-only followers
 
 **Status:** implemented. Shared state is the only state mode. It changes parts of the
-[architecture](architecture.md) contract. Source facts are from `b1fc78d` and SlateDB 0.18.1.
-
-## Problem
-
-Each member keeps its own SlateDB under `member-<id>/state`. Each member flushes and compacts the
-same data. A three-voter cluster therefore stores three copies of every SST, and it pays three
-times for S3 writes, compaction CPU, and compaction I/O. S3 already replicates each object, so
-the extra copies add cost but little durability.
-
-A shared SST pool (plan A) removes the copies only at snapshot install. Each member writes new
-SSTs after that, so the pool decays back to N copies. This design keeps one copy at all times.
+[architecture](architecture.md) contract. SlateDB facts are from SlateDB 0.18.1.
 
 ## Goals
+
+S3 already replicates each object, so a copy of the state on each member adds cost but little
+durability. This design keeps these goals:
 
 1. Store one SST copy for each cluster. Only the leader flushes, compacts, and collects garbage.
 2. Keep the Raft contract: a quorum of durable logs commits a write before any S3 upload.
 3. Keep follower reads: serializable reads, ReadIndex reads, and Watch on every member.
-4. Make a leader change cost no more than today. No member may replay or rescan state for it.
+4. A leader change does not replay or rescan state on any member.
 5. Never return wrong data. A missing object can fail a read, but it cannot change a result.
 
 Non-goals: local filesystem storage, cross-bucket members, and conversion of an existing
@@ -39,7 +32,7 @@ flowchart LR
     Db -. S3 objects .-> Reader
 ```
 
-- Every member applies committed entries as today. The apply output goes to an in-memory
+- Every member applies committed entries. The apply output goes to an in-memory
   **overlay**, not to SlateDB.
 - A **view** is a read-only SlateDB checkpoint, the member's **base**, plus the overlay above it.
   All reads and all apply-time evaluation use views.
@@ -71,7 +64,7 @@ flowchart LR
 The design depends on these rules. Later sections refer to them by number.
 
 1. **Prefix.** The shared `Db` holds the result of entries `1..=last_l0_seq` and nothing else.
-   Apply writes one batch at the last index of each group (`put_batch.rs:170-171`). A batch holds
+   Apply writes one batch at the last index of each group (`state/put_batch.rs`). A batch holds
    final row values, so a batch that spans an index is still correct on top of a state below it.
 2. **One state writer.** Only the holder of the current writer epoch can commit L0 changes and
    writer checkpoints. Compaction commits use the compactor epoch. The publisher calls
@@ -117,8 +110,6 @@ The design depends on these rules. Later sections refer to them by number.
   [Promotion](#promotion).
 - A credential that can delete objects can delete the data of every member. Keep recovery
   copies under separate credentials.
-- A data directory of replicated state mode, or of a member-local store, is not supported. A
-  member refuses to start on it.
 
 ## Promotion
 
@@ -237,13 +228,13 @@ does not poll (SlateDB `db_reader.rs:53-75`).
 - **Scan:** merge the segment ranges with the reader scan. An overlay delete hides the reader
   row. The service uses no range deletes, so a key-by-key merge is complete.
 - **Pinning:** a view holds `Arc` references to its reader and segments. Apply and base switches
-  cannot change it. This replaces the pinned `DbSnapshot` in `ReadView` (`state/read.rs:4-35`).
+  cannot change it.
   A view exists at each group end of the member, not at every index.
 - **Apply reads:** apply evaluates each entry against the view at `applied`. This covers point
-  reads, lease revoke scans, Auth scans, and compaction step scans. The group overlay
-  (`mvcc.rs:943-965`) stays on top for writes inside one group.
+  reads, lease revoke scans, Auth scans, and compaction step scans. The group overlay in
+  `mvcc.rs` stays on top for writes inside one group.
 - **Background planner:** the compaction planner reads a view that `plan_compaction` pins
-  when the plan starts (`state/compaction.rs:379-383`). Apply continues meanwhile.
+  when the plan starts. Apply continues meanwhile.
 - **Caches:** all readers of a member share one SlateDB `DbCache`, so a base switch keeps cached
   blocks. The writer and all readers of a member also read SSTs through one local disk cache.
   The CLI default is 8 GiB. See [configuration](configuration.md#storage-and-log-memory).
@@ -253,16 +244,15 @@ apply-time updates. They do not depend on SlateDB writes.
 
 ## Apply
 
-Apply keeps its order, grouping, and replies. Only the storage target changes:
+Apply keeps its order, grouping, and replies. Its storage target is the overlay:
 
 1. Evaluate the entry or group against the current view.
-2. Invalidate the `RowCache` rows for the changed keys, as `state.rs:362-366` does today.
+2. Invalidate the `RowCache` rows for the changed keys.
 3. Add the batch to the overlay and to the materializer queue.
 4. Update the derived state and publish the new view.
 5. Reply to waiting clients.
 
-Step 3 replaces `db.write_with_options` in `store_batch` (`state.rs:369`). The early-reply path
-(`PublishPuts`, `apply.rs:264-274`) uses the same steps. Replies no longer wait for a SlateDB
+The early-reply path (`PublishPuts`) uses the same steps. Replies do not wait for a SlateDB
 memtable insert.
 
 `ViewCheckpoint { checkpoint, covers }` is a new entry type. It closes the open segment and
@@ -278,10 +268,9 @@ raises its coverage, so it opens nothing and creates no checkpoint. The coverage
 checkpoint ID. Another checkpoint at the same `F`, such as a Defragment output, does not get it.
 
 In shared mode an entry that changes no state writes **no batch**. This covers empty entries and
-`ViewCheckpoint`. Today such entries still write `meta/applied`. Here that write would make the
-memtable dirty, and the age flush would then publish a checkpoint for it. Each announcement
-would cause the next one on an idle cluster. `applied` still advances in memory, and `F` stays
-the index of the last state change.
+`ViewCheckpoint`. A `meta/applied` write would make the memtable dirty, and the age flush
+would then publish a checkpoint for it. Each announcement would cause the next one on an idle
+cluster. `applied` still advances in memory, and `F` stays the index of the last state change.
 
 The overlay therefore keeps two positions. `pushed` is the index of the newest batch. The
 **covered index** is the applied index through which the stored batches are the whole state.
@@ -339,15 +328,14 @@ rate.
    (`manifest_writer.rs:401-468`).
 4. Propose `ViewCheckpoint { checkpoint }`.
 5. Also publish after each configuration change, so a checkpoint holds each new membership.
-   This replaces the forced checkpoint after a membership change (`node/schedule.rs:65-66`).
 
 The publisher acts only on progress that a state change made. No-op entries write no batch,
 so they never start a flush or a checkpoint. A test writes once and then waits several age
 intervals. It must see exactly one checkpoint and one announcement.
 
 An idle cluster makes no new checkpoints. Light writes make one each `--view-max-age`. Heavy
-writes make one for each 64 MiB memtable, a flush that also happens today. A checkpoint costs
-one manifest write and one small Raft entry.
+writes make one for each 64 MiB memtable. A checkpoint costs one manifest write and one small
+Raft entry.
 
 `--view-max-age` is the main trade-off. A shorter age reduces overlay memory and log retention.
 It also makes smaller L0 SSTs and more compaction.
@@ -471,20 +459,10 @@ new L0 SST, on each member. These rules apply:
 - A publication, a snapshot receipt, a restart, and a manual apply such as DST open a base with no
   warm. They do not wait for SST reads.
 
-Benchmark note: three members on one host with MinIO, 100,000 preloaded keys of 256 B, 64 clients.
-Before this step, followers missed 41% of their data block lookups. Linearizable random reads ran at
-11,300 ops/s with a p99 of 59 ms. With this step, followers missed none. Linearizable reads ran at
-29,400 ops/s with a p99 of 5.1 ms, and serializable reads at 32,800 ops/s with a p99 of 4.6 ms.
-Before this step, a second pass on the same cluster already ran at 24,600 ops/s. So cold blocks were
-the cause, not the cost of the overlay or the base reader.
-
-Each follower now downloads about the current-row bytes of every write once. In a run of
-100,000 puts of 256 B (put-c256), cluster-wide S3 GET response bytes rose from 2.5 MiB to
-45.3 MiB during the load, and from 1.9 MiB to 25.9 MiB while it settled: a 15 s pause and a
-checkpoint on each member. The total rose from 4.4 MiB to 71.2 MiB. The GET count did not
-change.
-After a Defragment or another compaction, both modes read cold compaction output. In the same
-setup, one read pass then ran at about 9,500 ops/s in both modes.
+On three members with MinIO and 100,000 keys of 256 B, the warm raised linearizable random
+reads from 11,300 to 29,400 ops/s. Each follower downloads about the current-row bytes of every
+write once. The GET count does not change. A Defragment or another compaction still leaves cold
+compaction output.
 
 ## Rebase
 
@@ -514,8 +492,7 @@ rebase again after the backoff.
 
 ## Log truncation and Raft snapshots
 
-- Today a member flushes its own SlateDB and then truncates (`storage.rs:347-409`). In shared
-  mode a member never flushes. It truncates through `F` of its base after step 5 of the switch.
+- A member never flushes. It truncates through `F` of its base after step 5 of the switch.
   The existing `snapshot_every` and `snapshot_min_bytes` rules still choose when. An automatic
   truncation on the leader also waits while a follower is below `F` by at most `snapshot_every`
   entries. That follower then catches up from the log. A snapshot would make it load the whole
@@ -525,12 +502,11 @@ rebase again after the backoff.
 - The Raft snapshot data becomes descriptor format 6: `{ checkpoint }`. The record metadata holds
   the index, term, and ConfState from the checkpoint. `Storage::snapshot` returns the newest
   checkpoint at once. It builds no image.
-- **Receive:** the HTTP handler opens `reader(C)` before it steps `MsgSnapshot` into Raft, as
-  today's handler copies objects first (`api.rs:103-117`). A failed open fails the request, and
-  Raft retries. The install takes the reader and keeps it across its tries. It drops the reader
-  when it succeeds, when Raft accepts a newer snapshot, or at a stop. A later receipt does not
-  replace it, also one of a stale snapshot that Raft then rejects. The member reports `C` in
-  `ViewAck`.
+- **Receive:** the HTTP handler opens `reader(C)` before it steps `MsgSnapshot` into Raft. A
+  failed open fails the request, and Raft retries. The install takes the reader and keeps it
+  across its tries. It drops the reader when it succeeds, when Raft accepts a newer snapshot, or
+  at a stop. A later receipt does not replace it, also one of a stale snapshot that Raft then
+  rejects. The member reports `C` in `ViewAck`.
 - The record index can be above `F(C)`. The record keeps the two apart: the checkpoint gives `F`
   and its term, and the record metadata gives the index and the term there. Install loads the
   state at `F`, so the counter and term rows match. It then raises the applied index, the
@@ -615,9 +591,8 @@ differ in whether the Raft log changes.
 
 **Common steps:**
 
-1. Build the derived state from `reader(C)`. This is a reader variant of
-   `StateMachine::open_at` (`state.rs:253-269`). It makes a new `RowCache`, invalidates the Watch
-   capture, and clears the compaction plan.
+1. Build the derived state from `reader(C)`, as `StateMachine::open_at` does for a reader. It
+   makes a new `RowCache`, invalidates the Watch capture, and clears the compaction plan.
 2. Load the quota counters from `meta/logical-size`, which each batch writes with the apply
    marker, so install does not scan every `etcd/` row. A base without a counter row that
    matches its apply marker makes install count the rows once (`state/maintenance.rs`).
@@ -649,8 +624,8 @@ A test crashes the member right after the adopt batch and then forces an electio
 must not vote with, or replicate, a discarded entry. A second test adopts checkpoint 100 with
 `applied = 90` and commit 110, crashes, and checks that 101–110 are still committed on restart.
 
-`KeyIndex::load` reads current rows with their values (`state/key_index.rs:82-90`). Install
-time therefore grows with the live data size. It does not grow with history or SST count.
+`KeyIndex::load` reads current rows with their values. Install time therefore grows with the
+live data size. It does not grow with history or SST count.
 
 ## Leader change and fencing
 
@@ -839,14 +814,7 @@ Restart first selects a checkpoint and then recovers the index.
 
 ## Operations
 
-| Operation | Shared mode behavior |
-| --- | --- |
-| Physical Compact | Steps apply to each overlay. The reply waits for a covering checkpoint |
-| Defragment | Leader only (writer and compactor). Followers forward it. Waits for an open writer |
-| Status `db_size` | Read from the view's manifest. All members report the same value |
-| HashKV and Hash | Computed from the view, as today from the local `Db` |
-| Backup export | Stream a pinned view. It needs no flush, so any member can export |
-| Alarms and quota | Unchanged. The counter and the quota are cluster-wide |
+The [operator guide](shared-state-guide.md#operations) lists the behavior of each operation.
 
 ## Failure cases
 
@@ -1056,14 +1024,14 @@ snapshot above the held entry. See [Read faults](#read-faults).
 - **Storage and S3 writes:** one copy of each SST, and one member's flush and compaction PUTs.
   Followers do no SlateDB writes, flushes, or compactions.
 - **Follower memory:** the overlay holds at most `--view-max-age` of writes or about one 64 MiB
-  memtable, plus any upload backlog. This is near the leader's unflushed data today.
+  memtable, plus any upload backlog.
 - **Leader memory:** the leader holds the overlay and the `Db` memtable. `Bytes` sharing removes
   most of the value copy. This must be measured before release.
 - **Snapshot install:** no data copy. It reads the live rows to rebuild the key index.
 - **Follower S3 reads:** each member reads the indexes, filters, and current-row blocks of each
   new L0 SST once, at its base switch. This adds few GET requests but about the current-row
   bytes of all writes.
-- **Fault domain:** members no longer hold independent copies. A writer bug or an object loss
+- **Fault domain:** members hold no independent copies. A writer bug or an object loss
   affects all members. HashKV can still detect divergent apply, but not storage corruption.
 - **Isolation:** every voter can write the shared prefix.
 - **Clocks:** writes and leader changes depend on bounded clock skew between hosts.
@@ -1082,17 +1050,6 @@ snapshot above the held entry. See [Read faults](#read-faults).
 - **Leader writes `Db` only, without an overlay:** a fence or a step-down then needs the derived
   state at `last_l0_seq`. That costs a full rescan on each leader change.
 
-## Rollout
-
-| Phase | Change | Behavior change |
-| --- | --- | --- |
-| 0 | Read trait over `DbSnapshot`, `WriteBatch` access, `meta/applied-term` | None |
-| 1 | Overlay, views, materializer, publisher, bootstrap on one voter | New mode only |
-| 2 | Base switch, `ViewAck`, retention, install, rebase, format 6, restart | New mode only |
-| 3 | Writer open, fencing, reopen, clock checks, and step-down | New mode only |
-| 4 | Operations, metrics, docs, and benchmarks | New mode only |
-| 5 | Remove replicated state mode and the member-local store | Only mode |
-
 ## Tests
 
 - **DST:** share one in-memory object store between members. Add leader changes at each
@@ -1106,7 +1063,7 @@ snapshot above the held entry. See [Read faults](#read-faults).
   gap and no duplicate.
 - **S3 stall:** stall S3 under write load with one old view pinned. Measure peak memory, check
   the pause, and check recovery after S3 returns. Not done yet: the pinned view and the memory
-  measurement. Today `stall_and_recover` and `the_overlay_limits_hold_while_the_writer_fails`
+  measurement. `stall_and_recover` and `the_overlay_limits_hold_while_the_writer_fails`
   stall or fail S3 on a single voter, with no pinned view. They check the pause and the recovery.
 - **Adopt and crash:** adopt a checkpoint above a conflicting log suffix, crash, and force an
   election. Also restart three voters after the first checkpoint with no membership change.
@@ -1126,19 +1083,6 @@ snapshot above the held entry. See [Read faults](#read-faults).
 - **Recovery:** restore a cluster after loss of the shared prefix at the target data size. A
   backup and a restore have no image size limit. Measure the restore time and the memory of the
   restoring member.
-
-## Decisions
-
-Sig-Codex recommended these answers, and siddontang accepted them on 2026-11-24.
-
-1. **Leader memory:** accept about 2× the unflushed data for the prototype. Slow uploads, queued
-   writes, and long reads can retain more, so enforce a total memory budget and measure peak RSS.
-2. **View age:** start with a 10 s maximum age for dirty data, with no timer work when idle.
-   Choose the release default from the 10 s and 30 s comparison in [Tests](#tests).
-3. **Scope:** shared state for new clusters only. Replicated state mode is removed, and its data
-   directories are not supported.
-4. **Write access:** all voters of one trusted cluster share write access, with the credential
-   rules in [Storage layout](#storage-layout).
 
 ## Appendix: SlateDB 0.18.1 facts
 
