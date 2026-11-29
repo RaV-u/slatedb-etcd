@@ -51,6 +51,8 @@ pub(in crate::node) struct Writer {
     gauges: Option<Gauges>,
     /// The highest manual checkpoint index that requested a publication after apply.
     checkpoint_requested: u64,
+    /// The highest batch through which a manual checkpoint requested a publication.
+    checkpoint_through: u64,
     /// A follower's manual checkpoint index that waits for apply on this leader.
     remote_checkpoint: u64,
     /// The highest index that a follower's manual checkpoint needs a base to cover.
@@ -181,6 +183,7 @@ impl Writer {
             open_hold: Hold::default(),
             gauges,
             checkpoint_requested: 0,
+            checkpoint_through: 0,
             remote_checkpoint: 0,
             demand: 0,
             certified: None,
@@ -310,13 +313,23 @@ impl Writer {
     }
 
     /// Request the publication for a manual checkpoint through `index` once apply reaches it.
-    /// Return true when this call requested it. Each index is requested once.
+    /// Return true when this call requested it.
+    ///
+    /// An index is requested again when its covering batch moves up. An entry without a batch
+    /// at `index` gives a request through an earlier batch. A later batch then keeps the
+    /// coverage of that publication at its row, below `index`. See `demand::coverage`. With no
+    /// new request, only the flush age would publish again.
     pub fn request_checkpoint(&mut self, index: u64, applied: u64) -> bool {
-        if index > applied || index <= self.checkpoint_requested {
+        if index > applied {
             return false;
         }
-        self.checkpoint_requested = index;
-        self.request_publication(index);
+        let through = self.covering(index);
+        if index <= self.checkpoint_requested && through <= self.checkpoint_through {
+            return false;
+        }
+        self.checkpoint_requested = self.checkpoint_requested.max(index);
+        self.checkpoint_through = self.checkpoint_through.max(through);
+        self.progress.request(through);
         true
     }
 
