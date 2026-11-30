@@ -85,21 +85,46 @@ pub(crate) struct Servers {
 /// Range of a large prefix succeeds as it does on etcd.
 pub(crate) const MAX_RANGE_RESPONSE_BYTES: usize = i32::MAX as usize;
 
-/// The largest KV request, as etcd's default `--max-request-bytes`. A larger request fails with
-/// `InvalidArgument` "etcdserver: request is too large".
-const MAX_REQUEST_BYTES: usize = 1536 * 1024;
+/// The largest KV message that etcd's gRPC server receives: its 1.5 MiB `--max-request-bytes`
+/// plus 512 KiB of gRPC overhead. The node checks the 1.5 MiB limit on each proposed write.
+const MAX_REQUEST_MESSAGE_BYTES: usize = crate::node::MAX_REQUEST_BYTES + 512 * 1024;
 
-/// The largest KV message that etcd's gRPC server receives: the request limit plus its 512 KiB
-/// gRPC overhead. A larger message fails with `ResourceExhausted`, as in grpc-go.
-const MAX_REQUEST_MESSAGE_BYTES: usize = MAX_REQUEST_BYTES + 512 * 1024;
-
-/// The largest KV message that Tonic decodes. A message between `MAX_REQUEST_MESSAGE_BYTES` and
-/// this limit reaches `Service::kv`, which returns grpc-go's error for it.
-const MAX_DECODED_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
-
-/// The bytes that etcd adds to a write when it proposes it: the `RequestHeader` field with a
-/// 10-byte request ID varint. etcd compares the size of that proposal with its request limit.
-const RAFT_HEADER_BYTES: usize = 14;
+/// Give a message that is over the decode limit grpc-go's status. Tonic answers `OutOfRange`,
+/// and etcd's gRPC server answers `ResourceExhausted` with this text.
+pub(crate) fn map_oversize<B>(mut response: axum::http::Response<B>) -> axum::http::Response<B> {
+    let headers = response.headers();
+    if headers
+        .get("grpc-status")
+        .is_none_or(|status| status != "11")
+    {
+        return response;
+    }
+    let Some(encoded) = headers.get("grpc-message").and_then(|m| m.to_str().ok()) else {
+        return response;
+    };
+    // Tonic percent-encodes the message, for example each space as `%20`.
+    let message = encoded
+        .replace("%20", " ")
+        .replace("%2C", ",")
+        .replace("%3A", ":");
+    let size = |prefix: &str| {
+        let rest = message.split(prefix).nth(1)?;
+        rest.split(' ').next()?.parse::<u64>().ok()
+    };
+    let (Some(found), Some(limit)) = (
+        size("decoded message length too large: found "),
+        size("the limit is: "),
+    ) else {
+        return response;
+    };
+    let text = format!("grpc: received message larger than max ({found} vs. {limit})");
+    let headers = response.headers_mut();
+    headers.insert("grpc-status", axum::http::HeaderValue::from_static("8"));
+    if let Ok(value) = axum::http::HeaderValue::from_str(&text) {
+        headers.insert("grpc-message", value);
+    }
+    response
+}
 
 impl Servers {
     pub(crate) fn new(
@@ -118,7 +143,7 @@ impl Servers {
                 .max_encoding_message_size(64 * 1024 * 1024),
             auth: auth_server::AuthServer::new(service.clone()),
             kv: KvServer::new(service.clone())
-                .max_decoding_message_size(MAX_DECODED_MESSAGE_BYTES)
+                .max_decoding_message_size(MAX_REQUEST_MESSAGE_BYTES)
                 .max_encoding_message_size(MAX_RANGE_RESPONSE_BYTES),
             lease: lease_server::LeaseServer::new(service.clone()),
             watch: watch_server::WatchServer::new(service)
@@ -199,14 +224,6 @@ impl Service {
         credentials: crate::auth::Credentials,
     ) -> Result<ResponseOp, Status> {
         let request = RequestOp { request: Some(op) };
-        if !mvcc::read_only(&request, false)
-            && proposal_bytes(&request, &credentials) > MAX_REQUEST_BYTES
-        {
-            // etcd checks only the writes that it proposes, with this code and text.
-            // kube-apiserver matches both, and then it writes the object again without its
-            // managed fields.
-            return Err(Status::invalid_argument("etcdserver: request is too large"));
-        }
         mvcc::validate(&request).map_err(|e| e.status())?;
         if let Some(response) = self.local_read(&request, &credentials).await? {
             return Ok(response);
@@ -337,30 +354,14 @@ fn is_forwarded<T>(request: &Request<T>) -> bool {
         && request.metadata().contains_key("x-slatedb-forwarded")
 }
 
-/// The size of the proposal that etcd builds for write `request`. The request header adds the
-/// request ID, and with Auth the user name and the auth revision.
-fn proposal_bytes(request: &RequestOp, credentials: &crate::auth::Credentials) -> usize {
-    let user = credentials
-        .user
-        .as_ref()
-        .map_or(0, |user| 2 + user.len() + 9);
-    request.encoded_len() + RAFT_HEADER_BYTES + user
-}
-
 impl Service {
     /// Run one KV request. `response` takes the typed response out of the reply.
-    async fn kv<T: prost::Message, R>(
+    async fn kv<T, R>(
         &self,
         request: Request<T>,
         op: fn(T) -> Op,
         response: fn(Resp) -> Option<R>,
     ) -> Result<Response<R>, Status> {
-        let received = request.get_ref().encoded_len();
-        if received > MAX_REQUEST_MESSAGE_BYTES {
-            return Err(Status::resource_exhausted(format!(
-                "grpc: received message larger than max ({received} vs. {MAX_REQUEST_MESSAGE_BYTES})"
-            )));
-        }
         let credentials = credentials(&request);
         let forwarded = is_forwarded(&request);
         let reply = self

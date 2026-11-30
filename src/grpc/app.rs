@@ -175,6 +175,7 @@ impl Future for AppFuture {
         match self.get_mut() {
             Self::Grpc { fut, outgoing } => {
                 let Ok(response) = std::task::ready!(fut.as_mut().poll(cx));
+                let response = super::map_oversize(response);
                 let response = RpcObserver::response(outgoing.take(), response);
                 Poll::Ready(Ok(response.map(AppBody::Grpc)))
             }
