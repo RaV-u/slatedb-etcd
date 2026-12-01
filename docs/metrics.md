@@ -149,8 +149,7 @@ process, so embedded members of one process share them.
 | Family | Meaning |
 | --- | --- |
 | `slatedb_etcd_state_cache_lookups_total` | SlateDB cache lookups, by `kind` and `result` |
-| `slatedb_etcd_row_cache_lookups_total` | Current-row cache lookups of point reads, by `result` |
-| `slatedb_etcd_row_read_duration_seconds` | Storage reads of rows that the row cache missed |
+| `slatedb_etcd_row_read_duration_seconds` | Storage reads of current rows by pinned point reads |
 | `slatedb_etcd_shared_point_reads_total` | Shared-mode point reads by `source`: `overlay`, `base` |
 | `slatedb_etcd_read_corrupt_total` | Reads that met stored data that does not decode |
 

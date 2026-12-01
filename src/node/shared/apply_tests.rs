@@ -263,7 +263,6 @@ async fn lose_a_checkpoint_object(lose: Lose) {
         crate::state::StateCache {
             block_bytes: 1,
             meta_bytes: 1,
-            row_bytes: 0,
             disk_bytes: 0,
         },
         &state_options,

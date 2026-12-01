@@ -279,12 +279,8 @@ fn page_rows(limit: i64) -> Option<usize> {
 
 enum ReadDb<'a, R> {
     Live(&'a R),
-    /// A pinned view at sequence `seq`. Its point reads share rows through the row cache.
-    Pinned {
-        db: &'a R,
-        rows: &'a crate::state::rows::RowCache,
-        seq: u64,
-    },
+    /// A pinned read view.
+    Pinned(&'a R),
     /// Applied state plus earlier writes of the same apply group.
     Overlay {
         db: &'a R,
@@ -296,7 +292,7 @@ enum ReadDb<'a, R> {
 impl<R: StateRead> ReadDb<'_, R> {
     async fn get(&self, key: &[u8]) -> Result<Option<bytes::Bytes>, slatedb::Error> {
         match self {
-            Self::Live(db) | Self::Pinned { db, .. } => db.get(key).await,
+            Self::Live(db) | Self::Pinned(db) => db.get(key).await,
             Self::Overlay { db, previous, rows } => {
                 if let Some(value) = previous.get(key) {
                     return Ok(value);
@@ -309,32 +305,18 @@ impl<R: StateRead> ReadDb<'_, R> {
         }
     }
 
-    /// Read the current row of a user key. Pinned views share rows through the row cache.
+    /// Read the current row of a user key. The read time of a pinned view goes to `row_read`.
     async fn current(&self, key: &[u8]) -> KvResult<Option<KeyValue>> {
-        let decode = |row: &[u8]| KeyValue::decode(row).map_err(KvError::storage);
-        let Self::Pinned { db, rows, seq } = self else {
-            let row = self
-                .get(&current_key(key))
-                .await
-                .map_err(KvError::storage)?;
-            return row.as_deref().map(decode).transpose();
-        };
-        let seq = *seq;
-        let meters = &crate::metrics::reads::READS;
-        if let Some(kv) = rows.get(key, seq, decode) {
-            meters.row.hit.inc();
-            return kv.map(Some);
-        }
-        meters.row.miss.inc();
-        let timer = meters.row_read.start_timer();
-        let row = db.get(&current_key(key)).await.map_err(KvError::storage)?;
-        timer.observe_duration();
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let kv = decode(&row)?;
-        rows.fill(key, &row, seq);
-        Ok(Some(kv))
+        let timer = matches!(self, Self::Pinned(_))
+            .then(|| crate::metrics::reads::READS.row_read.start_timer());
+        let row = self
+            .get(&current_key(key))
+            .await
+            .map_err(KvError::storage)?;
+        drop(timer);
+        row.as_deref()
+            .map(|row| KeyValue::decode(row).map_err(KvError::storage))
+            .transpose()
     }
 
     /// Return the group write of a current row, if an earlier group member changed it.
@@ -352,7 +334,7 @@ impl<R: StateRead> ReadDb<'_, R> {
             Self::Overlay { .. } => Err(slatedb::Error::unavailable(
                 "scan over an apply group overlay".to_string(),
             )),
-            Self::Live(db) | Self::Pinned { db, .. } => Ok(db),
+            Self::Live(db) | Self::Pinned(db) => Ok(db),
         }
     }
 
@@ -667,7 +649,7 @@ impl<R: StateRead> View<'_, R> {
         revision: i64,
         keep: usize,
     ) -> KvResult<Option<(Vec<KeyValue>, i64)>> {
-        let (Some(keys), ReadDb::Pinned { db, .. }) = (self.keys, &self.db) else {
+        let (Some(keys), ReadDb::Pinned(db)) = (self.keys, &self.db) else {
             return Ok(None);
         };
         let bounds = current_bounds(key, end);
@@ -984,7 +966,6 @@ pub async fn read(
 
 pub(crate) async fn read_snapshot(
     db: &impl StateRead,
-    rows: &crate::state::rows::RowCache,
     revision: i64,
     compact_revision: i64,
     request: &RequestOp,
@@ -992,11 +973,7 @@ pub(crate) async fn read_snapshot(
     keys: &crate::state::key_index::KeyPin,
 ) -> KvResult<ResponseOp> {
     read_from(
-        ReadDb::Pinned {
-            db,
-            rows,
-            seq: keys.seq(),
-        },
+        ReadDb::Pinned(db),
         revision,
         compact_revision,
         request,
@@ -1038,10 +1015,8 @@ pub(super) fn row_bytes(kv: &KeyValue) -> usize {
 /// Read a streaming Range from a pinned snapshot within `budget` bytes of rows.
 /// `None` means the rows exceed the budget. The caller can repeat the read on the same snapshot
 /// without a budget and get the same result.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn read_snapshot_within(
     db: &impl StateRead,
-    rows: &crate::state::rows::RowCache,
     revision: i64,
     compact_revision: i64,
     request: &RequestOp,
@@ -1050,11 +1025,7 @@ pub(crate) async fn read_snapshot_within(
     budget: usize,
 ) -> Option<KvResult<ResponseOp>> {
     let result = read_from(
-        ReadDb::Pinned {
-            db,
-            rows,
-            seq: keys.seq(),
-        },
+        ReadDb::Pinned(db),
         revision,
         compact_revision,
         request,

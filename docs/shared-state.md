@@ -246,10 +246,9 @@ apply-time updates. They do not depend on SlateDB writes.
 Apply keeps its order, grouping, and replies. Its storage target is the overlay:
 
 1. Evaluate the entry or group against the current view.
-2. Invalidate the `RowCache` rows for the changed keys.
-3. Add the batch to the overlay and to the materializer queue.
-4. Update the derived state and publish the new view.
-5. Reply to waiting clients.
+2. Add the batch to the overlay and to the materializer queue.
+3. Update the derived state and publish the new view.
+4. Reply to waiting clients.
 
 The early-reply path (`PublishPuts`) uses the same steps. Replies do not wait for a SlateDB
 memtable insert.
@@ -598,7 +597,7 @@ differ in whether the Raft log changes.
 **Common steps:**
 
 1. Build the derived state from `reader(C)`, as `StateMachine::open_at` does for a reader. It
-   makes a new `RowCache`, invalidates the Watch capture, and clears the compaction plan.
+   invalidates the Watch capture and clears the compaction plan.
 2. Load the quota counters from `meta/logical-size`, which each batch writes with the apply
    marker, so install does not scan every `etcd/` row. A base without a counter row that
    matches its apply marker makes install count the rows once (`state/maintenance.rs`).

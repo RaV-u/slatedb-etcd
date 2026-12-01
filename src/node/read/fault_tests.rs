@@ -18,7 +18,7 @@ use tokio_stream::StreamExt;
 /// The tests that count corrupt reads run one at a time, so each sees only its own count.
 pub(crate) static COUNTED: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// A member on `faults` with no block, metadata, or row cache. Without a disk cache, each read of
+/// A member on `faults` with no block or metadata cache. Without a disk cache, each read of
 /// a flushed row then reads the store.
 fn config(dir: &std::path::Path, faults: &Arc<FaultStore>, disk_bytes: u64) -> ServerConfig {
     let mut config = ServerConfig::single_node(
@@ -28,7 +28,6 @@ fn config(dir: &std::path::Path, faults: &Arc<FaultStore>, disk_bytes: u64) -> S
     config.state_cache = crate::state::StateCache {
         block_bytes: 1,
         meta_bytes: 1,
-        row_bytes: 0,
         disk_bytes,
     };
     config

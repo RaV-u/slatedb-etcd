@@ -781,7 +781,6 @@ async fn slow_base() -> (StateMachine, Arc<crate::object::faults::FaultStore>) {
         StateCache {
             block_bytes: 1,
             meta_bytes: 1,
-            row_bytes: 0,
             disk_bytes: 0,
         },
         &shared::Options {

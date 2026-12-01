@@ -1,4 +1,4 @@
-//! Counters of the state read path: SlateDB cache lookups, row cache lookups, and point reads.
+//! Counters of the state read path: SlateDB cache lookups and point reads.
 //!
 //! The counters are process-wide. A standalone member has one process, so they describe that
 //! member. Embedded members of one process share them. The SlateDB cache outlives a snapshot
@@ -42,10 +42,7 @@ pub(crate) struct ReadMeters {
     pub index: Lookups,
     pub filter: Lookups,
     pub stats: Lookups,
-    rows: IntCounterVec,
-    /// Row cache lookups of linearizable and serializable point reads.
-    pub row: Lookups,
-    /// Storage reads of current rows that the row cache did not serve.
+    /// Storage reads of current rows by pinned point reads.
     pub row_read: Histogram,
     shared: IntCounterVec,
     /// Shared-mode point reads that the overlay served.
@@ -63,13 +60,6 @@ impl ReadMeters {
             ),
             &["kind", "result"],
         )?;
-        let rows = IntCounterVec::new(
-            Opts::new(
-                "slatedb_etcd_row_cache_lookups_total",
-                "Current-row cache lookups of point reads in this process, by result.",
-            ),
-            &["kind", "result"],
-        )?;
         let shared = IntCounterVec::new(
             Opts::new(
                 "slatedb_etcd_shared_point_reads_total",
@@ -80,7 +70,7 @@ impl ReadMeters {
         let row_read = Histogram::with_opts(
             HistogramOpts::new(
                 "slatedb_etcd_row_read_duration_seconds",
-                "Time of storage reads of current rows that the row cache did not serve.",
+                "Time of storage reads of current rows by pinned point reads in this process.",
             )
             .buckets(exponential_buckets(0.00001, 2.0, 20)?),
         )?;
@@ -89,11 +79,9 @@ impl ReadMeters {
             index: Lookups::of(&cache, "index"),
             filter: Lookups::of(&cache, "filter"),
             stats: Lookups::of(&cache, "stats"),
-            row: Lookups::of(&rows, "current"),
             overlay_reads: shared.with_label_values(&["overlay"]),
             base_reads: shared.with_label_values(&["base"]),
             cache,
-            rows,
             row_read,
             shared,
         })
@@ -102,7 +90,6 @@ impl ReadMeters {
     /// Add the read counters to a member registry.
     pub(crate) fn register(&self, registry: &Registry) -> Result<()> {
         registry.register(Box::new(self.cache.clone()))?;
-        registry.register(Box::new(self.rows.clone()))?;
         registry.register(Box::new(self.row_read.clone()))?;
         registry.register(Box::new(self.shared.clone()))?;
         Ok(())

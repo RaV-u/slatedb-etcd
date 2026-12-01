@@ -4,7 +4,6 @@ use super::*;
 pub(crate) struct ReadView {
     metrics: Arc<crate::metrics::StateMeters>,
     state: StateView,
-    rows: Arc<super::rows::RowCache>,
     pub revision: i64,
     pub compact_revision: i64,
     pub auth: Arc<crate::auth::Store>,
@@ -21,7 +20,6 @@ impl StateMachine {
         Arc::new(ReadView {
             metrics: self.metrics.clone(),
             state: self.pinned_state(),
-            rows: self.rows.clone(),
             revision: self.revision,
             compact_revision: self.compact_revision,
             auth: self.auth.clone(),
@@ -48,7 +46,6 @@ impl ReadView {
     ) -> Result<crate::proto::etcdserverpb::ResponseOp, mvcc::KvError> {
         mvcc::read_snapshot(
             db,
-            &self.rows,
             self.revision,
             self.compact_revision,
             request,
@@ -96,7 +93,6 @@ impl ReadView {
         let result = match budget {
             Some(budget) => match mvcc::read_snapshot_within(
                 &state,
-                &self.rows,
                 self.revision,
                 self.compact_revision,
                 request,
@@ -112,7 +108,6 @@ impl ReadView {
             None => {
                 mvcc::read_snapshot(
                     &state,
-                    &self.rows,
                     self.revision,
                     self.compact_revision,
                     request,
@@ -148,7 +143,7 @@ mod tests {
     use crate::proto::etcdserverpb::*;
 
     #[tokio::test]
-    async fn shared_rows_match_each_pinned_view() {
+    async fn each_pinned_view_reads_its_own_row() {
         let dir = tempfile::tempdir().unwrap();
         let mut state = StateMachine::open_test(dir.path()).await.unwrap();
         let put = |value: &[u8]| RequestOp {
@@ -182,22 +177,12 @@ mod tests {
         };
         state.apply_etcd(1, &put(b"v1")).await.unwrap();
         let first = state.read_view();
-        // Fill the shared row, then hit it.
-        for _ in 0..2 {
-            assert_eq!(value(first.clone()).await.unwrap(), b"v1");
-        }
-        assert!(state.rows.get(b"key", state.applied, |_| ()).is_some());
-        state.apply_etcd(2, &put(b"v2")).await.unwrap();
-        assert!(state.rows.get(b"key", state.applied, |_| ()).is_none());
-        let second = state.read_view();
-        // The older view cannot install its row after the newer write.
         assert_eq!(value(first.clone()).await.unwrap(), b"v1");
-        assert!(state.rows.get(b"key", state.applied, |_| ()).is_none());
-        for _ in 0..2 {
-            assert_eq!(value(second.clone()).await.unwrap(), b"v2");
-        }
-        assert!(state.rows.get(b"key", state.applied, |_| ()).is_some());
-        // A cached newer row does not answer the older view.
+        state.apply_etcd(2, &put(b"v2")).await.unwrap();
+        let second = state.read_view();
+        // A newer write does not change the row of the older view.
+        assert_eq!(value(first.clone()).await.unwrap(), b"v1");
+        assert_eq!(value(second.clone()).await.unwrap(), b"v2");
         assert_eq!(value(first.clone()).await.unwrap(), b"v1");
         let delete = RequestOp {
             request: Some(Op::RequestDeleteRange(DeleteRangeRequest {
