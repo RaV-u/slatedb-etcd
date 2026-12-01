@@ -37,6 +37,8 @@ pub(super) struct AppliedState {
     pub quota_bytes: i64,
     /// The flag of this member differs from `quota_bytes`.
     pub quota_mismatch: bool,
+    /// The `AlarmType` of each active alarm, in the order of the alarm list.
+    pub alarms: Vec<i32>,
     /// The stored membership row, if any. See `state::cluster`.
     pub members_row: Option<crate::state::cluster::MembersRow>,
     /// The leader whose row differed from this row at the last check.
@@ -69,6 +71,7 @@ impl AppliedState {
             base_checkpoint: state.base_checkpoint(),
             quota_bytes: state.quota_bytes(),
             quota_mismatch: state.quota_mismatch(),
+            alarms: state.alarms.iter().map(|a| a.alarm).collect(),
             members_row: state.members_row.clone(),
             members_mismatch: state.members_mismatch,
             members_checked: state.members_checked,
