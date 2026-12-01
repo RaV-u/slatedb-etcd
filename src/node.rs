@@ -1497,7 +1497,8 @@ impl Node {
         if read {
             return false;
         }
-        // The request ID is a 64-bit varint, 10 bytes in etcd's ID generator.
+        // The request ID is a 64-bit varint. Count its maximum width, 10 bytes: an etcd ID
+        // can be shorter, so etcd can accept a request a few bytes larger than this check.
         let mut header = 1 + 10;
         let auth = &self.state.auth;
         if let Some(user) = credentials.and_then(|c| auth.identity(c).ok()) {
