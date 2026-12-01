@@ -161,6 +161,10 @@ impl Servers {
             .route_service("/etcdserverpb.KV/{*method}", self.kv)
             .route_service("/etcdserverpb.Lease/{*method}", self.lease)
             .route_service("/etcdserverpb.Watch/{*method}", self.watch)
+            // The same status mapping as `app::App`, for callers of this router.
+            .layer(axum::middleware::map_response(
+                |response: axum::response::Response| async move { map_oversize(response) },
+            ))
     }
 }
 
@@ -459,6 +463,45 @@ impl Kv for Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review of #225: the public router maps an oversize KV message to grpc-go's status, as
+    /// `app::App` does. etcd answers `ResourceExhausted` above 2 MiB.
+    #[tokio::test]
+    async fn the_router_answers_an_oversize_message_as_etcd() {
+        let (events, _receiver) = mpsc::channel(4);
+        let router = service(
+            1,
+            events,
+            &BTreeMap::new(),
+            crate::auth::TokenIssuer::parse("simple").unwrap(),
+            crate::tls::Transport::default(),
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut kv = crate::proto::etcdserverpb::kv_client::KvClient::new(channel)
+            .max_encoding_message_size(8 << 20);
+        let put = PutRequest {
+            key: b"k".to_vec(),
+            value: vec![b'v'; 2 << 20],
+            ..Default::default()
+        };
+        let status = kv.put(put).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status:?}");
+        assert!(
+            status
+                .message()
+                .starts_with("grpc: received message larger than max ("),
+            "{status:?}"
+        );
+        assert!(status.message().ends_with(" vs. 2097152)"), "{status:?}");
+    }
 
     /// Start a LIST through the KV handler and take the reply sender the node would hold.
     async fn start_range() -> (
