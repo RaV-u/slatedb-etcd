@@ -1,11 +1,14 @@
 """Check the package selection and the verdict of check-kubernetes-integration.py.
 
 The tests replace the clusters and the Go test runs with fakes. They need no Go or Kubernetes.
+The source checks use a small local git repository.
 """
 
+from contextlib import ExitStack
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -36,8 +39,10 @@ class Fakes:
 
     def __init__(self, script=default, start_error=None):
         self.script, self.start_error, self.directories = script, start_error, []
+        self.started = False
 
     def start_cluster(self, stack, directory, executable, backend, *_):
+        self.started = True
         if self.start_error:
             raise self.start_error
         self.directories.append(sorted(p.name for p in directory.iterdir()))
@@ -55,35 +60,46 @@ class Fakes:
         return code, converted, 1.0
 
 
-class Runner(unittest.TestCase):
+class Fixture(unittest.TestCase):
+    """A fake Kubernetes checkout and a work directory."""
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.kubernetes = self.root / "kubernetes"
-        for package in ("good", "other"):
+        for package in ("good", "other", "objectmeta"):
             (self.kubernetes / "test/integration" / package).mkdir(parents=True)
         self.work = self.root / "work"
 
-    def main(self, fakes, packages):
+    def main(self, fakes, packages, *flags, check_source=False):
+        """Run the script with fakes. Return the exit status and the summary of the last run."""
         header = {"kubernetes": runner.KUBERNETES_TAG, "packages": {}}
         argv = ["check", "--kubernetes", str(self.kubernetes), "--etcd", str(self.root / "etcd"),
-                "--work", str(self.work), "--packages", packages]
-        with mock.patch.object(sys, "argv", argv), \
-                mock.patch.object(runner, "describe", lambda *_: dict(header, packages={})), \
-                mock.patch.object(runner, "start_cluster", fakes.start_cluster), \
-                mock.patch.object(runner, "run_package", fakes.run_package), \
-                mock.patch.object(runner, "build", lambda k, p, o: o / "fake.test"), \
-                mock.patch.object(runner, "healthy", lambda *_: True), \
-                mock.patch("builtins.print"):
+                "--work", str(self.work), "--packages", packages, *flags]
+        with ExitStack() as stack:
+            if not check_source:
+                stack.enter_context(mock.patch.object(runner, "check_source", lambda *_: None))
+            for name, fake in (("describe", lambda *_: dict(header, packages={})),
+                               ("start_cluster", fakes.start_cluster),
+                               ("run_package", fakes.run_package),
+                               ("build", lambda k, p, o: o / "fake.test"),
+                               ("healthy", lambda *_: True)):
+                stack.enter_context(mock.patch.object(runner, name, fake))
+            stack.enter_context(mock.patch.object(sys, "argv", argv))
+            stack.enter_context(mock.patch("builtins.print"))
             with self.assertRaises(SystemExit) as exit:
                 runner.main()
+        if not isinstance(exit.exception.code, int):
+            return exit.exception.code, None
         return exit.exception.code, self.summary()
 
     def summary(self):
         runs = sorted(self.work.glob("run-*"), key=lambda p: int(p.name[4:]))
         return json.loads((runs[-1] / "summary.json").read_text())
 
+
+class Runner(Fixture):
     def test_presets_select_all_53_packages_once(self):
         self.assertEqual(len(runner.expand("main")), 42)
         self.assertEqual(len(runner.expand("extra")), 11)
@@ -157,6 +173,31 @@ class Runner(unittest.TestCase):
                          [("good", "TestLarge")])
         self.assertEqual(summary["service_only"][0]["message"], "a_test.go:1: different error")
 
+    def test_filter_without_a_match_fails(self):
+        def script(package, backend):
+            return [], 0, 0  # Go exits 0 if -test.run matches no test.
+
+        code, summary = self.main(Fakes(script), "good,other", "--run", "NoMatchingTest")
+        self.assertEqual(code, 1)
+        self.assertFalse(summary["complete"])
+        self.assertFalse(summary["passed"])
+        self.assertEqual(summary["incomplete"], {
+            runner.ALL_PACKAGES: "etcd: no test ran, --run 'NoMatchingTest' matched no test"})
+
+    def test_selection_without_tests_fails(self):
+        code, summary = self.main(Fakes(lambda *_: ([], 0, 0)), "objectmeta")
+        self.assertEqual(code, 1)
+        self.assertEqual(summary["incomplete"], {runner.ALL_PACKAGES: "etcd: no test ran"})
+
+    def test_package_without_tests_in_a_run_with_tests_passes(self):
+        def script(package, backend):
+            return ([] if package == "objectmeta" else passed("TestA")), 0, 0
+
+        code, summary = self.main(Fakes(script), "good,objectmeta", "--run", "TestA")
+        self.assertEqual(code, 0)
+        self.assertTrue(summary["complete"])
+        self.assertEqual(summary["packages"]["objectmeta"]["service"]["results"], {})
+
     def test_start_error_still_writes_the_summary(self):
         error = RuntimeError("Cluster did not become healthy")
         with self.assertRaises(RuntimeError):
@@ -194,6 +235,62 @@ class Runner(unittest.TestCase):
                 with self.assertRaises(SystemExit) as exit:
                     runner.main()
             self.assertEqual(exit.exception.code, 2)
+
+
+class Source(Fixture):
+    """Check the Kubernetes checkout before a cluster starts."""
+
+    def setUp(self):
+        super().setUp()
+        for package, test in (("good", "a_test.go"), ("other", "b_test.go")):
+            (self.kubernetes / "test/integration" / package / test).write_text("package x\n")
+        self.git("init", "-q")
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "v1.34.1")
+        commit = self.git("rev-parse", "HEAD").strip()
+        patch = mock.patch.object(runner, "KUBERNETES_COMMIT", commit)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def git(self, *arguments):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com",
+                               "-c", "commit.gpgsign=false", *arguments], cwd=self.kubernetes,
+                              check=True, capture_output=True, text=True).stdout
+
+    def refused(self, packages="good"):
+        """Return the error message. Check that no cluster and no run directory started."""
+        fakes = Fakes()
+        code, _ = self.main(fakes, packages, check_source=True)
+        self.assertIsInstance(code, str)
+        self.assertFalse(fakes.started)
+        self.assertEqual(list(self.work.glob("run-*")), [])
+        return code
+
+    def test_clean_checkout_is_accepted(self):
+        # An untracked file in a package that is not selected does not change the run.
+        (self.kubernetes / "test/integration/other/added_test.go").write_text("package x\n")
+        code, summary = self.main(Fakes(), "good", check_source=True)
+        self.assertEqual(code, 0)
+        self.assertTrue(summary["passed"])
+
+    def test_other_commit_is_refused(self):
+        (self.kubernetes / "README").write_text("next\n")
+        self.git("add", "README")
+        self.git("commit", "-q", "-m", "next")
+        self.assertIn("Expected Kubernetes v1.34.1 at commit", self.refused())
+
+    def test_edited_test_file_is_refused(self):
+        (self.kubernetes / "test/integration/other/b_test.go").write_text("package y\n")
+        self.assertIn("changed: test/integration/other/b_test.go", self.refused())
+
+    def test_staged_test_file_is_refused(self):
+        (self.kubernetes / "test/integration/good/a_test.go").write_text("package y\n")
+        self.git("add", ".")
+        self.assertIn("changed: test/integration/good/a_test.go", self.refused())
+
+    def test_added_test_file_is_refused(self):
+        (self.kubernetes / "test/integration/good/added_test.go").write_text("package x\n")
+        self.assertIn("untracked: test/integration/good/added_test.go", self.refused())
 
 
 if __name__ == "__main__":

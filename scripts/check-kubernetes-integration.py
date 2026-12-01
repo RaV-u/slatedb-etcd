@@ -14,10 +14,16 @@ the tests that fail only on the service. Run it on a host with Go, from any dire
         --kubernetes ~/src/kubernetes --etcd ~/etcd-v3.6.5-linux-amd64/etcd --work tmp/k8s-it
 
 `--packages` takes package paths and the presets `main` (42 packages), `extra` (11), and `all`.
+Before it starts a cluster, the script checks that the Kubernetes checkout is at the v1.34.1
+commit. The checkout must have no staged or unstaged change. A selected package directory must have
+no untracked file.
+
 The exit status is 0 only for a complete comparison without service-only failures. A comparison is
 incomplete if a package is missing, does not build, or has no usable result on a backend. A test
 that started without a final result, an abnormal exit, or a test2json error leaves no usable result.
-`summary.json` lists these packages under `incomplete`, also after an error.
+A comparison is also incomplete if no test ran on a backend in all the selected packages, for
+example because `--run` matched no test. One package without tests, such as `objectmeta`, is
+permitted. `summary.json` lists these packages under `incomplete`, also after an error.
 """
 
 import argparse
@@ -37,6 +43,9 @@ from upstream_source import start_cluster
 
 ROOT = Path(__file__).resolve().parents[1]
 KUBERNETES_TAG = "v1.34.1"
+KUBERNETES_COMMIT = "93248f9ae092f571eb870b7664c534bfc7d00f03"
+# The `incomplete` key of a reason that applies to all the selected packages.
+ALL_PACKAGES = "all packages"
 QUOTA = 8 * 1024 * 1024 * 1024  # The quota that the Kubernetes test etcd uses.
 SENTINEL = ".kubernetes-integration-run"
 # The etcd storage packages come first.
@@ -212,6 +221,14 @@ def incomplete(summary, packages, backends):
                 continue
             reasons[package] = f"{backend}: {reason}"
             break
+    # A package without tests is permitted. A comparison without a test on a backend is not.
+    for backend in backends:
+        ran = [runs[backend] for runs in summary["packages"].values() if backend in runs]
+        if ran and not any(run["results"] for run in ran):
+            run = summary.get("run")
+            reasons[ALL_PACKAGES] = f"{backend}: no test ran" + (
+                f", --run {run!r} matched no test" if run else "")
+            break
     return reasons
 
 
@@ -236,17 +253,45 @@ def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def git(kubernetes, *arguments):
+    # Do not refresh the index of the checkout.
+    result = subprocess.run(["git", "--no-optional-locks", *arguments], cwd=kubernetes,
+                            capture_output=True, text=True)
+    if result.returncode != 0:
+        raise SystemExit(f"git {' '.join(arguments)} failed in {kubernetes}: "
+                         f"{result.stderr.strip()}")
+    return result.stdout
+
+
+def check_source(kubernetes, packages):
+    """Stop if the Kubernetes checkout is not the expected commit with clean test inputs.
+
+    A staged or unstaged change anywhere can change the tests. An untracked file in a selected
+    package directory can add a test.
+    """
+    commit = git(kubernetes, "rev-parse", "HEAD").strip()
+    if commit != KUBERNETES_COMMIT:
+        raise SystemExit(f"Expected Kubernetes {KUBERNETES_TAG} at commit {KUBERNETES_COMMIT}, "
+                         f"found {commit}")
+    directories = tuple(f"test/integration/{package}/" for package in packages)
+    dirty = []
+    for line in git(kubernetes, "status", "--porcelain=v1", "--untracked-files=all").splitlines():
+        status, path = line[:2], line[3:]
+        if status != "??":
+            dirty.append(f"changed: {path}")
+        elif path.startswith(directories):
+            dirty.append(f"untracked: {path}")
+    if dirty:
+        raise SystemExit(f"The Kubernetes checkout {kubernetes} has changed test inputs. "
+                         "Remove the changes and the untracked files:\n  " + "\n  ".join(dirty))
+
+
 def describe(kubernetes, executables, backends):
-    """Check the Kubernetes tag, and return the summary header with the tool versions."""
-    tag = subprocess.run(["git", "describe", "--tags", "--exact-match"], cwd=kubernetes,
-                         capture_output=True, text=True).stdout.strip()
-    if tag != KUBERNETES_TAG:
-        raise SystemExit(f"Expected Kubernetes {KUBERNETES_TAG}, found {tag or 'no tag'}")
+    """Return the summary header with the tool versions."""
     etcd = executables["etcd"]
     return {
-        "kubernetes": tag,
-        "kubernetes_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=kubernetes,
-                                                     text=True).strip(),
+        "kubernetes": KUBERNETES_TAG,
+        "kubernetes_commit": KUBERNETES_COMMIT,
         "go": subprocess.check_output(["go", "version"], text=True).strip(),
         "etcd": subprocess.check_output([etcd, "--version"], text=True).splitlines()[0],
         "service_sha256": sha256(executables["service"]) if "service" in backends else None,
@@ -301,7 +346,9 @@ def main():
     kubernetes, work = args.kubernetes.resolve(), args.work.resolve()
     args.etcd = args.etcd.resolve()
     executables = {"etcd": args.etcd, "service": args.binary.resolve()}
+    check_source(kubernetes, packages)
     summary = describe(kubernetes, executables, backends)
+    summary["run"] = args.run
     work = new_run(work)
     print("Run directory:", work, flush=True)
     ctl = args.etcd.parent / "etcdctl"

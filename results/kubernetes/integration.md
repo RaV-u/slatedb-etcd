@@ -209,11 +209,17 @@ This report used two commands, each with its own `--work` directory. The first s
 `--packages main` (42 packages). The second selected `--packages extra` (11 packages).
 A rerun of the failed tests added `--run` and selected three packages.
 
+Before it starts a cluster, the script checks that the checkout is at commit `93248f9`. The
+checkout must have no staged or unstaged change. A selected package directory must have no
+untracked file.
+
 Each run creates a new `run-N` directory below `--work`, with new member data. The script deletes
 no files. The exit status is 1 for an incomplete comparison or a service-only failure.
 A comparison is incomplete if a package is missing, does not build, or has no usable result.
 A test that started without a final result, an abnormal exit, or a test2json error leaves no
-usable result. `summary.json` lists these packages under `incomplete`.
+usable result. A comparison in which no test ran on a backend is also incomplete, for example if
+`--run` matches no test. One package without tests, such as `objectmeta`, is permitted.
+`summary.json` lists these packages under `incomplete`.
 
 Raw `test2json` logs and `summary.json` go to `tmp/kubernetes-integration/run-N/`.
 One package log can exceed 600 MB. The raw logs of this report are not in the repository.
