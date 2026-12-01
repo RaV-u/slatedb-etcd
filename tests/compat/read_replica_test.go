@@ -47,9 +47,6 @@ func TestLearnersServeLinearizableReadsAndWatch(t *testing.T) {
 
 	for _, endpoint := range endpoints {
 		learner := client(t, []string{endpoint})
-		status, err := learner.Status(ctx, endpoint)
-		require.NoError(t, err)
-		require.True(t, status.IsLearner)
 		// The learner may still install its snapshot, so the first read can fail.
 		require.Eventually(t, func() bool {
 			attempt, cancel := context.WithTimeout(ctx, time.Second)
@@ -57,6 +54,11 @@ func TestLearnersServeLinearizableReadsAndWatch(t *testing.T) {
 			_, err := learner.Get(attempt, "replica")
 			return err == nil
 		}, 15*time.Second, 100*time.Millisecond, "learner %s does not serve reads", endpoint)
+		// A linearizable read applies the change that added the learner, so it now knows its
+		// role. Before that, it does not find itself in the members.
+		status, err := learner.Status(ctx, endpoint)
+		require.NoError(t, err)
+		require.True(t, status.IsLearner)
 		watch := learner.Watch(ctx, "replica-watch")
 		// A linearizable read on the learner sees a write that the leader acknowledged before.
 		put, err := api.Put(ctx, "replica", "v-"+endpoint)
