@@ -8,11 +8,10 @@ use slatedb::object_store::memory::InMemory;
 use slatedb::object_store::ObjectStore;
 use std::sync::Arc;
 
-/// No block, metadata, or row cache, so each read of a flushed row reads the store.
+/// No block or metadata cache, so each read of a flushed row reads the store.
 const COLD: crate::state::StateCache = crate::state::StateCache {
     block_bytes: 1,
     meta_bytes: 1,
-    row_bytes: 0,
     disk_bytes: 0,
 };
 

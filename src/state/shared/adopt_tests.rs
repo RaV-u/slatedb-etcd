@@ -7,11 +7,10 @@ use crate::state::shared::tests::{checkpoint, options, put, writer};
 use crate::state::source::rows;
 use slatedb::object_store::memory::InMemory;
 
-/// No block, metadata, or row cache, so a load of a base reads the store.
+/// No block or metadata cache, so a load of a base reads the store.
 const COLD: StateCache = StateCache {
     block_bytes: 1,
     meta_bytes: 1,
-    row_bytes: 0,
     disk_bytes: 0,
 };
 

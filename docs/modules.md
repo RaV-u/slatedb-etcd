@@ -21,8 +21,8 @@ The table gives the responsibility of each module. A module is not always the ow
   `node/checkpoint`, `ReadIndexTable` in `node/read/table`, `LeaseClock` in `node/lease/clock`,
   `PeerLinks` in `node/links`, `LogPipeline` in `node/ready/pipeline`, `ApplyScheduler` in
   `node/schedule/scheduler`, `Group` in `node/proposal`, `Publisher` in `node/forwarding` and
-  `node/watch`, the log `Worker` in `node/log`, `KeyIndex` in `state/key_index`, `Overlay` in
-  `state/overlay`, and `RowCache` in `state/rows`.
+  `node/watch`, the log `Worker` in `node/log`, `KeyIndex` in `state/key_index`, and `Overlay` in
+  `state/overlay`.
 
 | Module | Responsibility |
 | --- | --- |

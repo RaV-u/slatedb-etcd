@@ -374,11 +374,6 @@ pub(crate) struct KeyPin {
 }
 
 impl KeyPin {
-    /// The SlateDB sequence number of the pinned view.
-    pub(crate) fn seq(&self) -> u64 {
-        self.seq
-    }
-
     /// Count the current keys in `[begin, end)` at the pinned sequence. `end == [0]` means no
     /// upper bound. The interval follows `mvcc::current_bounds`.
     pub(crate) fn count(&self, begin: &[u8], end: &[u8]) -> i64 {

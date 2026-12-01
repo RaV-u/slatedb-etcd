@@ -1225,7 +1225,7 @@ impl StateMachine {
                 .await?
             }
         };
-        let location = transfer::Location::new(&join(root, STATE), cache);
+        let location = transfer::Location::new(&join(root, STATE));
         let state_root = location.root();
         let source = Arc::new(Source {
             store: store.clone(),
@@ -1246,7 +1246,6 @@ impl StateMachine {
             state_root == source.state(),
             "shared state has no generations"
         );
-        let rows = Arc::new(rows::RowCache::new(cache.row_bytes));
         let admin = Arc::new(slatedb::admin::Admin::builder(state_root.as_str(), store).build());
         match &options.restore {
             Some(restore) => restore::seed(&source, &admin, restore).await?,
@@ -1289,7 +1288,7 @@ impl StateMachine {
             holders.clone(),
         );
         let reads = shared.live();
-        let mut state = Self::load(admin, location, rows, reads, shared).await?;
+        let mut state = Self::load(admin, location, reads, shared).await?;
         holders.register(&state.metrics.registry)?;
         // The state loads at the row, so its counter and term rows match. The record gives the
         // index and the term of the extension.

@@ -30,9 +30,6 @@ pub(crate) mod overlay;
 pub(crate) mod put_batch;
 pub(crate) mod quota;
 mod read;
-pub(crate) mod rows;
-#[cfg(test)]
-mod rows_tests;
 pub(crate) mod shared;
 mod snapshot;
 mod source;
@@ -85,8 +82,6 @@ pub struct StateMachine {
     logical_bytes: crate::state::Usage,
     pub(crate) current: current::CurrentRows,
     pub(crate) key_index: key_index::KeyIndex,
-    /// Current rows shared by pinned point reads.
-    pub(crate) rows: Arc<rows::RowCache>,
     pub(crate) write_batches: u64,
     pub alarms: Vec<crate::proto::etcdserverpb::AlarmMember>,
     pub applied: u64,
@@ -127,8 +122,6 @@ pub struct StateCache {
     pub block_bytes: u64,
     /// Budget for cached SST indexes, filters, and stats.
     pub meta_bytes: u64,
-    /// Budget for current rows of linearizable point reads. Zero disables the row cache.
-    pub row_bytes: u64,
     /// Budget for SST parts on local disk, under `<data-dir>/sst-cache`. Zero disables the disk
     /// cache, so every SST read that misses the memory cache goes to the object store.
     pub disk_bytes: u64,
@@ -139,7 +132,6 @@ impl Default for StateCache {
         Self {
             block_bytes: 64 * 1024 * 1024,
             meta_bytes: 64 * 1024 * 1024,
-            row_bytes: 64 * 1024 * 1024,
             disk_bytes: 0,
         }
     }
@@ -315,7 +307,6 @@ impl StateMachine {
     async fn load(
         admin: Arc<slatedb::admin::Admin>,
         location: Arc<transfer::Location>,
-        rows: Arc<rows::RowCache>,
         reads: StateView,
         shared: shared::Shared,
     ) -> Result<Self> {
@@ -348,7 +339,6 @@ impl StateMachine {
             quota_flag: 0,
             current: current::CurrentRows::default(),
             key_index: key_index::KeyIndex::load(&reads).await?,
-            rows,
             logical_bytes,
             write_batches: 0,
             alarms,
@@ -408,10 +398,9 @@ impl StateMachine {
     #[cfg(test)]
     pub(crate) async fn open_memory() -> Result<Self> {
         let store = Arc::new(slatedb::object_store::memory::InMemory::new());
-        let location = transfer::Location::new("state", StateCache::default());
+        let location = transfer::Location::new("state");
         let admin =
             Arc::new(slatedb::admin::Admin::builder(location.root(), store.clone()).build());
-        let rows = Arc::new(rows::RowCache::new(0));
         let reads = StateView::Memory(view::MemoryView::default());
         // The overlay and base stay empty. Apply writes the rows into `reads`.
         let source = shared::offline_source(store, "", StateCache::default())?;
@@ -423,7 +412,7 @@ impl StateMachine {
             options.pin_max,
             Arc::new(overlay::Holders::new(options.overlay_max_bytes)),
         );
-        Self::load(admin, location, rows, reads, shared).await
+        Self::load(admin, location, reads, shared).await
     }
 
     /// Open a state for a test on the in-memory store of `dir`. A later open of the same `dir`
@@ -509,12 +498,6 @@ impl StateMachine {
             // still records that the state at `index` is the state after its newest batch.
             self.shared.overlay.cover(index);
             return Ok(size);
-        }
-        // Drop shared rows before SlateDB may expose the change. See `rows`.
-        for key in batch.keys() {
-            if let Some(key) = key.strip_prefix(mvcc::CURRENT) {
-                self.rows.invalidate(key, index);
-            }
         }
         self.put_logical_size(&mut batch, index, size);
         let batch = Arc::new(batch);

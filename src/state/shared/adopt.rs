@@ -28,7 +28,6 @@ impl StateMachine {
             Arc::from([Arc::default()]),
             u64::MAX,
         ));
-        let rows = Arc::new(rows::RowCache::new(self.location.cache.row_bytes));
         let admin = self.admin.clone();
         let location = self.location.clone();
         // The candidate loads with a `Shared` of its own. Only a valid candidate takes the
@@ -41,7 +40,7 @@ impl StateMachine {
             shared.pin_max,
             shared.holders.clone(),
         );
-        let mut next = Self::load(admin, location, rows, reads, own)
+        let mut next = Self::load(admin, location, reads, own)
             .await
             .map_err(candidate_fault)?;
         if next.applied_term != 0 && term != 0 {

@@ -768,8 +768,8 @@ matching counter and compares the two. A release build uses a matching, complete
 Snapshot replacement uses the same batch path.
 Snapshot import accepts only the current format, version 4.
 Each member caches immutable SST data in two weighted Moka caches. Each has 64 MiB by default.
-One holds data blocks. The other holds SST indexes, filters, and stats. A third 64 MiB cache
-holds current rows for linearizable point reads, and a local disk cache holds SST parts.
+One holds data blocks. The other holds SST indexes, filters, and stats. A local disk cache holds
+SST parts.
 Moka admits an entry only if it is more frequent than all entries it would evict together.
 A shared cache full of 4 KiB blocks thus rejects every multi-MiB SST index.
 These budgets are separate from Raft log memory. They have no time-based expiry.
