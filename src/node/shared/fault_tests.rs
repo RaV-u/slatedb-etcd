@@ -1599,6 +1599,7 @@ async fn the_overlay_limits_hold_while_the_writer_fails() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = shared_config(dir.path(), &faults);
     config.overlay_max_bytes = limit;
+    config.fault_controls = true;
     let server = Server::start(config).await.unwrap();
     server.wait_ready(Duration::from_secs(15)).await.unwrap();
     eventually("the first checkpoint", async || {
@@ -1607,12 +1608,24 @@ async fn the_overlay_limits_hold_while_the_writer_fails() {
     .await;
     faults.set(FAIL_STATE_PUT);
     let channel = channel(&server).await;
-    // Each write alone applies above twice the soft limit.
+    // Each write alone applies above twice the soft limit. Then apply pauses, and the leader
+    // rejects new writes. A write waits for apply only if it is in the log before that. So apply
+    // waits 2 s before each job until the log holds all 8 writes. Writes that arrive one by one
+    // on a slow host also reach the log then. The first reply comes before the 5 s timeout.
+    apply_delay(&server, 2000).await;
     let puts = (0..8_u8).map(|n| {
         let mut kv = KvClient::new(channel.clone());
         async move { kv.put(put(&format!("k{n}"), &"x".repeat(96 * 1024))).await }
     });
-    let written = futures::future::join_all(puts).await;
+    let held = async {
+        eventually("8 committed writes before the first apply", async || {
+            let status = status(&server).await;
+            status["pending"] == 8 && status["apply_lag"].as_u64() >= Some(8)
+        })
+        .await;
+        apply_delay(&server, 0).await;
+    };
+    let (written, ()) = tokio::join!(futures::future::join_all(puts), held);
     assert!(written.iter().any(Result::is_ok));
     eventually("the apply pause", async || {
         status(&server).await["shared_state"]["writer"]["paused"] == true
@@ -1654,6 +1667,18 @@ async fn the_overlay_limits_hold_while_the_writer_fails() {
     kv.range(linear).await.unwrap();
     kv.put(put("k-after", "x")).await.unwrap();
     server.shutdown().await.unwrap();
+}
+
+/// Set the delay before each apply job of `server`. Its fault controls must be on.
+async fn apply_delay(server: &Server, delay_ms: u64) {
+    reqwest::Client::new()
+        .post(format!("{}/debug/apply-delay", server.client_url()))
+        .json(&serde_json::json!({ "delay_ms": delay_ms }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
 }
 
 /// Three shared voters, each behind its own fault store over one object store. Each member's
