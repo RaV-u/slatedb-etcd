@@ -11,6 +11,22 @@ three-member cluster at `5e41fe3`, on macOS arm64 with Colima.
 - A three-replica nginx Deployment rolled out, and its Service answered HTTP requests.
 - k3s stored its objects under `/registry` in slatedb-etcd.
 
+## Kubernetes conformance on k3s
+
+On 2026-11-29, Sonobuoy v0.57.5 ran the Kubernetes conformance tests (`[Conformance]`, serial)
+on the k3s demo above. The run took 1 h 44 min.
+
+| Specs run | Pass | Fail |
+| --- | --- | --- |
+| 424 | 422 | 2 |
+
+Both failures need a second node, and the demo has one k3s node:
+
+- `Conformance Tests should have at least two untainted nodes`
+- `Daemon set should rollback without unnecessary restarts`
+
+No failure came from the datastore. We did not run the same suite on k3s with etcd.
+
 ## Kubernetes storage tests
 
 `tests/downstream/storage_test.go` runs every exported test function of the Kubernetes storage
@@ -47,5 +63,5 @@ and kube-apiserver then retries the write without `managedFields`.
 ## Open work
 
 - Return etcd's error for a request above 1.5 MiB.
-- Run the Kubernetes conformance tests on the k3s demo.
+- Run the conformance tests on a k3s cluster with two or more nodes.
 - Run kind and kubeadm with an external slatedb-etcd cluster.
