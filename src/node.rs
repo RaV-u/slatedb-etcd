@@ -402,6 +402,9 @@ impl Node {
             &shared,
         )
         .await?;
+        let manual_apply = transport_override.is_some();
+        // Before recovery, which can announce checkpoints too. See `Worker::step`.
+        state.set_open_retries(!manual_apply);
         let recovered = async {
             // Apply takes the quota from the cluster claim. The flag only shows a difference.
             state.set_quota_flag(options.effective_quota());
@@ -481,12 +484,10 @@ impl Node {
                 return Err(error);
             }
         };
-        let manual_apply = transport_override.is_some();
         let identity = crate::peer::Identity {
             cluster: options.cluster_id.clone(),
             store: Some(state.store_id().to_string()),
         };
-        state.set_open_retries(!manual_apply);
         let links = match transport_override {
             Some(senders) => links::PeerLinks::manual(senders),
             None => links::PeerLinks::dial(
