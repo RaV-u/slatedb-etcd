@@ -92,6 +92,7 @@ jobs:
           python3 scripts/test_benchmark.py
           python3 scripts/test_profile.py
           python3 scripts/test_history.py
+          python3 scripts/test_kubernetes_integration.py
           python3 scripts/check-history.py --range "$HISTORY_RANGE"
           python3 scripts/test_secret_scan.py
           python3 scripts/check-secrets.py
