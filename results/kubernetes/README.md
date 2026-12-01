@@ -62,6 +62,6 @@ and kube-apiserver then retries the write without `managedFields`.
 
 ## Open work
 
-- Return etcd's error for a request above 1.5 MiB.
+- Rerun the five affected integration tests after #225.
 - Run the conformance tests on a k3s cluster with two or more nodes.
 - Run kind and kubeadm with an external slatedb-etcd cluster.
