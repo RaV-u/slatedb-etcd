@@ -1,0 +1,42 @@
+name: Bug report
+description: Report wrong behavior, a crash, or a difference from etcd.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: Describe the behavior and the behavior that you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Give the commands, client calls, or a test. Remove credentials and private data.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: etcd
+    attributes:
+      label: etcd behavior
+      description: If you know it, describe what etcd v3.6 does for the same steps.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The output of `slatedb-etcd --version`, or the commit or image tag.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Operating system, object store (AWS S3, RustFS, or other), and member count.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant log lines. Review them for payloads and paths before you post.
+      render: text

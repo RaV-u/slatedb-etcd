@@ -1,6 +1,8 @@
 # Quick start
 
 This guide starts local test nodes. It does not describe a production deployment.
+To try the service without a build, use the
+[Docker Compose demo](../README.md#try-it-in-five-minutes).
 Use empty data directories for a new cluster. Keep data directories when restarting existing nodes.
 
 ## Prerequisites

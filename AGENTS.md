@@ -1,3 +1,8 @@
+# Find code and tests
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md#find-the-test-for-a-change) for the test of each code
+area and [docs/modules.md](docs/modules.md) for module ownership.
+
 # Writing instructions
 
 All writing must use line-wrapped (100 character) ASD-STE100 Simplified Technical English: Github issues and comments, PR titles and descriptions, RFCs, review comments, commit messages, docs and code comments. Active voice, sentences under 30 words, two ideas per sentence at most, no filler.

@@ -1,0 +1,22 @@
+name: Feature request
+description: Propose a new behavior or a missing etcd feature.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: Describe the use case. Name the client or project, for example Kubernetes.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: Describe the behavior that you want. Link the etcd documentation if it applies.
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Contribution
+      options:
+        - label: I can open a pull request for this.

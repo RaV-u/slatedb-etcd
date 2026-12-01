@@ -101,8 +101,9 @@ Use the [resource benchmark](../../docs/benchmarks.md) for process CPU and memor
 Pull requests run the full CLI smoke profile and the source coverage check.
 They also run the three recipe benchmarks, all runnable client examples, four HashKV cases,
 and the full common suite. The gate requires all 73 named AutoTLS subtests to pass.
-The weekly and manual **Full etcd suites** workflow runs all Go suites and load profiles
-on one and three members. It also checks the upstream Prometheus alert rules, release images,
+The manual **Full etcd suites** workflow runs all Go suites and load profiles on one and three
+members. It measures the gap to etcd and is not a merge gate.
+It also checks the upstream Prometheus alert rules, release images,
 and archive checksums from both release mirrors. The heatmap runs on demand from the CLI.
 CI stores the results as artifacts, including failures. Each process job requires zero skips.
 
