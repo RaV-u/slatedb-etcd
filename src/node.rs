@@ -669,6 +669,13 @@ impl Node {
         self.writer.set_clock(now_ms);
     }
 
+    /// Tests: the switch that holds apply. While it is true, the apply worker starts no job
+    /// that changes the state or prepares puts. Raft still commits entries.
+    #[cfg(test)]
+    pub(crate) fn apply_hold(&self) -> tokio::sync::watch::Sender<bool> {
+        self.worker.hold()
+    }
+
     /// Run with no peer queue. Peer frames can still come through `events`.
     pub async fn run(self, events: mpsc::Receiver<Event>) -> Result<()> {
         let (_, peers) = mpsc::channel(1);

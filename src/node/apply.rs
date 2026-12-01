@@ -297,6 +297,9 @@ struct Executor {
     /// fails the replay.
     #[cfg(test)]
     before_replay: Option<Box<dyn FnOnce() -> Result<()> + Send>>,
+    /// Tests: while this is true, a job that changes the state or prepares puts waits.
+    #[cfg(test)]
+    held: tokio::sync::watch::Receiver<bool>,
 }
 
 impl Drop for Executor {
@@ -364,6 +367,11 @@ impl Executor {
         }
         if (changes_state || matches!(work.job, Job::PreparePuts { .. })) && !work.delay.is_zero() {
             tokio::time::sleep(work.delay).await;
+        }
+        #[cfg(test)]
+        if changes_state || matches!(work.job, Job::PreparePuts { .. }) {
+            // A dropped sender also ends the hold.
+            let _ = self.held.wait_for(|held| !held).await;
         }
         let output = match work.job {
             #[cfg(test)]
@@ -600,6 +608,9 @@ pub(super) struct Worker {
     task: Option<tokio::task::JoinHandle<Result<()>>>,
     #[cfg(test)]
     manual: Option<(Executor, mpsc::Receiver<Work>)>,
+    /// Tests: holds the jobs that change the state. See `Executor::held`.
+    #[cfg(test)]
+    hold: tokio::sync::watch::Sender<bool>,
 }
 
 impl Drop for Worker {
@@ -621,6 +632,8 @@ impl Worker {
         let (work, mut jobs) = mpsc::channel::<Work>(PIPELINE_DEPTH);
         let (done, completed) = mpsc::channel(PIPELINE_DEPTH);
         let (control, signals) = retry::signals();
+        #[cfg(test)]
+        let (hold, held) = tokio::sync::watch::channel(false);
         let mut executor = Executor {
             state,
             events,
@@ -631,6 +644,8 @@ impl Worker {
             reported: None,
             #[cfg(test)]
             before_replay: None,
+            #[cfg(test)]
+            held,
         };
         #[cfg(test)]
         if manual {
@@ -640,6 +655,7 @@ impl Worker {
                 completed,
                 task: None,
                 manual: Some((executor, jobs)),
+                hold,
             };
         }
         assert!(!manual, "manual apply is only available in tests");
@@ -671,7 +687,15 @@ impl Worker {
             task: Some(task),
             #[cfg(test)]
             manual: None,
+            #[cfg(test)]
+            hold,
         }
+    }
+
+    /// Tests: the switch that holds the jobs that change the state. See `Executor::held`.
+    #[cfg(test)]
+    pub fn hold(&self) -> tokio::sync::watch::Sender<bool> {
+        self.hold.clone()
     }
 
     pub async fn shutdown(&mut self) -> Result<()> {

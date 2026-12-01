@@ -1607,12 +1607,24 @@ async fn the_overlay_limits_hold_while_the_writer_fails() {
     .await;
     faults.set(FAIL_STATE_PUT);
     let channel = channel(&server).await;
-    // Each write alone applies above twice the soft limit.
+    // Each write alone applies above twice the soft limit. Then apply pauses, and the leader
+    // rejects new writes. A write waits for apply only if it is in the log before that. So apply
+    // holds until the log holds all 8 writes, also when they arrive one by one on a slow host.
+    // The first reply needs its prepare job, so it must come before the 5 s request timeout.
+    server.hold_apply(true);
     let puts = (0..8_u8).map(|n| {
         let mut kv = KvClient::new(channel.clone());
         async move { kv.put(put(&format!("k{n}"), &"x".repeat(96 * 1024))).await }
     });
-    let written = futures::future::join_all(puts).await;
+    let held = async {
+        eventually("8 committed writes before the first apply", async || {
+            let status = status(&server).await;
+            status["pending"] == 8 && status["apply_lag"].as_u64() >= Some(8)
+        })
+        .await;
+        server.hold_apply(false);
+    };
+    let (written, ()) = tokio::join!(futures::future::join_all(puts), held);
     assert!(written.iter().any(Result::is_ok));
     eventually("the apply pause", async || {
         status(&server).await["shared_state"]["writer"]["paused"] == true

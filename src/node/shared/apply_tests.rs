@@ -377,6 +377,7 @@ async fn lose_a_checkpoint_object(lose: Lose) {
         signals,
         reported: None,
         before_replay: None,
+        held: tokio::sync::watch::channel(false).1,
     };
     if deleted {
         executor.state.admin.delete_checkpoint(id).await.unwrap();

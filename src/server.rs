@@ -160,6 +160,9 @@ pub struct Server {
     events: mpsc::Sender<Event>,
     stop: watch::Sender<bool>,
     task: Option<JoinHandle<Result<()>>>,
+    /// Tests: the switch that holds apply. See `Node::apply_hold`.
+    #[cfg(test)]
+    apply_hold: watch::Sender<bool>,
 }
 
 impl Server {
@@ -365,6 +368,8 @@ impl Server {
             }
             node
         };
+        #[cfg(test)]
+        let apply_hold = node.apply_hold();
         let diagnostics = router(ApiState {
             events: events.clone(),
             peer_events,
@@ -446,6 +451,8 @@ impl Server {
             events,
             stop,
             task: Some(task),
+            #[cfg(test)]
+            apply_hold,
         })
     }
 
@@ -462,6 +469,13 @@ impl Server {
     /// Get the bound peer socket address.
     pub fn peer_addr(&self) -> SocketAddr {
         self.config.peer_listen.unwrap_or(self.config.listen)
+    }
+
+    /// Tests: hold apply while `held` is true. Raft still commits entries, but no job that
+    /// changes the state or prepares puts starts. Release the hold before `shutdown`.
+    #[cfg(test)]
+    pub(crate) fn hold_apply(&self, held: bool) {
+        self.apply_hold.send_replace(held);
     }
 
     /// Get the local client endpoint. Remote hosts must use the advertised client URL.
