@@ -272,7 +272,6 @@ impl Node {
                     if let Some(change) = command.change.as_ref().filter(|_| !superseded) {
                         self.raw.apply_conf_change(change)?;
                         self.checkpoints.membership_changed(self.state.applied);
-                        self.tick_clock(false);
                         self.prune_write_proofs();
                     }
                     if let Some(LeaseCommand::Expire { id, generation }) = command.lease {
@@ -351,7 +350,6 @@ impl Node {
             Output::Adopted(conf) if self.installing() => drop(conf),
             Output::Adopted(conf) => {
                 shared::reconcile_conf(&mut self.raw, &conf)?;
-                self.tick_clock(false);
                 self.prune_write_proofs();
             }
             Output::RejectedBase(rejected) => self.reject_base(rejected),

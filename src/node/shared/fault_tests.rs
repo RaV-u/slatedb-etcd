@@ -5,8 +5,8 @@ pub(super) use super::super::tests::channel;
 use super::super::tests::{eventually, new_writer, shared_config, status};
 use super::*;
 use crate::object::faults::{
-    FaultStore, CORRUPT_MANIFEST, DELAY_SHARED, FAIL_PUT, FAIL_STATE_PUT, PAUSE_MANIFEST_READ,
-    PAUSE_PUT, STALL_BOOTSTRAP_READ, STALL_MANIFEST_READ, STALL_STATE_PUT,
+    FaultStore, CORRUPT_MANIFEST, DELAY_SHARED, FAIL_PUT, FAIL_STATE_PUT, PAUSE_PUT,
+    STALL_BOOTSTRAP_READ, STALL_MANIFEST_READ, STALL_STATE_PUT,
 };
 use crate::proto::etcdserverpb::{
     kv_client::KvClient, maintenance_client::MaintenanceClient, MoveLeaderRequest, PutRequest,
@@ -538,7 +538,7 @@ impl Leader {
 }
 
 fn clock() -> Clock {
-    Clock::system(Duration::from_secs(5), None)
+    Clock::system(None)
 }
 
 /// Item 1 of the review: the publication of a Defragment fails, and the writer opens again.
@@ -682,73 +682,6 @@ async fn a_request_behind_a_hung_read_starts_the_watchdog() {
     assert!(requested.elapsed() >= STALL);
     faults.set(0);
     leader.close().await;
-}
-
-/// A clock refusal counts at once, and the next open does not wait for the old writer, whose
-/// close waits on a held manifest read. The clock recovers, and the new writer publishes while
-/// that read is still held.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_clock_refusal_does_not_wait_for_the_old_close() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
-    let mut first = Leader::open(faults.clone(), Duration::from_millis(100), clock()).await;
-    first.lead(2);
-    first.covered(1, Duration::from_secs(10)).await;
-    first.put("tick").await;
-    first.covered(2, Duration::from_secs(10)).await;
-    let events = first.events.clone();
-    // The first writer closes completely, so the next writer is the only one that reads the
-    // manifest in the background.
-    first.writer().sync(false, 2, &events);
-    first.writer().stop().await;
-    // The first clock check after the open holds the next manifest read of the opened writer,
-    // and refuses only once that read waits. The read then holds the close of the refused
-    // writer. Each later check reads the real clock, so the next writer opens. A check before
-    // the open finds no writer that polls its manifest, so it reads the real clock.
-    let armed = Arc::new(AtomicBool::new(true));
-    let mut skewed = clock();
-    let now = clock().now_ms;
-    let (arm, store) = (armed.clone(), faults.clone());
-    skewed.now_ms = Arc::new(move || {
-        if !arm.swap(false, Ordering::SeqCst) {
-            return now();
-        }
-        // An opened writer polls its manifest in the background every 100 ms. Wait until that
-        // poll holds the read.
-        store.set(PAUSE_MANIFEST_READ);
-        let limit = Instant::now() + Duration::from_millis(500);
-        while store.entered.available_permits() == 0 {
-            if Instant::now() >= limit {
-                store.set(0);
-                arm.store(true, Ordering::SeqCst);
-                return now();
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        now() - 60_000
-    });
-    let mut writer = new_writer(&first.handles, Duration::from_millis(100), skewed);
-    writer.sync(true, 3, &events);
-    let health = writer.health().clone();
-    eventually("the clock fault", async || {
-        health.status()["last_error_class"] == "clock"
-    })
-    .await;
-    let held = tokio::time::timeout(Duration::from_secs(5), faults.entered.acquire());
-    held.await.unwrap().unwrap().forget();
-    let index = first.state.applied + 1;
-    let put = crate::proto::etcdserverpb::RequestOp {
-        request: Some(crate::proto::etcdserverpb::request_op::Request::RequestPut(
-            put("after", "v"),
-        )),
-    };
-    first.state.apply_etcd(index, &put).await.unwrap();
-    first.covered(index, Duration::from_secs(15)).await;
-    assert_eq!(health.pending_closes(), 1);
-    faults.release.add_permits(1);
-    writer.sync(false, 3, &events);
-    writer.stop().await;
-    first.close().await;
 }
 
 /// A database whose memtable flush hangs in an SST put that never returns.
@@ -936,72 +869,36 @@ async fn a_pending_restore_starts_no_watchdog() {
     leader.close().await;
 }
 
-/// A clock that is too far behind the shared writer clock counts as a writer fault. After three
-/// refusals the leader must hand over its leadership.
+/// A new leader whose clock is one minute behind the shared writer clock writes at once, with no
+/// clock fault. Its writer clock stands at the stored time, and `/status` shows the lag.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_clock_over_the_skew_limit_makes_a_handoff_due() {
+async fn a_leader_behind_the_shared_writer_clock_writes_at_once() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let mut first = Leader::open(store.clone(), Duration::from_millis(100), clock()).await;
+    let mut ahead = clock();
+    let now = clock().now_ms;
+    ahead.now_ms = Arc::new(move || now() + 60_000);
+    let mut first = Leader::open(store.clone(), Duration::from_millis(100), ahead).await;
     first.lead(2);
     first.covered(1, Duration::from_secs(10)).await;
     first.put("tick").await;
     first.covered(2, Duration::from_secs(10)).await;
-    let mut lagging = clock();
-    let now = clock().now_ms;
-    lagging.now_ms = Arc::new(move || now() - 60_000);
     let events = first.events.clone();
     first.writer().sync(false, 2, &events);
-    let mut writer = new_writer(&first.handles, Duration::from_millis(100), lagging);
-    writer.sync(true, 3, &first.events);
-    let health = writer.health().clone();
-    eventually("three clock refusals", async || health.handoff_due()).await;
-    assert_eq!(health.status()["last_error_class"], "clock");
-    writer.sync(false, 3, &first.events);
-    writer.stop().await;
+    first.writer().stop().await;
+    first.writer = new_writer(&first.handles, Duration::from_millis(100), clock());
+    first.lead(3);
+    let index = first.put("behind").await;
+    first.covered(index, Duration::from_secs(10)).await;
+    let status = first.writer().status();
+    assert!(
+        status["clock"]["behind_ms"].as_i64() > Some(50_000),
+        "{status}"
+    );
+    assert_eq!(status["health"]["faults"], 0, "{status}");
     first.close().await;
 }
 
-/// A leader of three voters gets no clock samples. While it is idle, the wait is no due work
-/// and never stalls. A batch that waits counts toward `STALL`: the fault is a stall, not a clock
-/// fault, so `clock_alarm` stays clear and the handoff is due.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_clock_wait_stalls_only_with_a_due_batch() {
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let clock = clock();
-    let voters = [1, 2, 3].map(|id| (id, Some(id))).into_iter().collect();
-    clock.configure(2, 1, voters);
-    let mut leader = Leader::open(store, Duration::from_millis(100), clock.clone()).await;
-    leader.lead(2);
-    eventually("the wait for samples", async || clock.waiting()).await;
-    // An earlier term of this member wrote each batch, so no batch waits.
-    let applied = leader.state.applied;
-    let writer = leader.writer();
-    writer.progress().reset(applied);
-    writer.note_clock_wait();
-    assert_eq!(writer.waiting(), None);
-    assert!(!writer.health().check(writer.waiting()));
-    assert!(!writer.health().handoff_due());
-    // A batch now waits for the writer.
-    let index = leader.state.applied + 1;
-    let put = crate::proto::etcdserverpb::RequestOp {
-        request: Some(crate::proto::etcdserverpb::request_op::Request::RequestPut(
-            put("k-due", "v"),
-        )),
-    };
-    leader.state.apply_etcd(index, &put).await.unwrap();
-    let writer = leader.writer();
-    writer.note_clock_wait();
-    assert!(writer.clock_due().is_some());
-    writer.set_clock_due(Some(Instant::now() - STALL - Duration::from_secs(1)));
-    writer.note_clock_wait();
-    assert!(writer.health().check(writer.waiting()));
-    assert!(writer.health().handoff_due());
-    assert_eq!(writer.health().status()["last_error_class"], "stalled");
-    assert_eq!(writer.clock().alarm_name(), None);
-    leader.close().await;
-}
-
-/// The writer clock of three voters is one hour behind the machine clock. The writer task
+/// The writer clock is one hour behind the machine clock. The writer task
 /// pauses just after it publishes its open writer. A Defragment that reads the slot then gets
 /// the `Db` together with an admin on its clock, and the compactor of the writer accepts the
 /// job and its outputs.
@@ -1011,10 +908,7 @@ async fn a_defragment_gets_the_open_writer_with_its_clock() {
     let mut clock = clock();
     let machine = clock.now_ms.clone();
     clock.now_ms = Arc::new(move || machine() - 3_600_000);
-    let voters = || [1, 2, 3].map(|id| (id, Some(id))).into_iter().collect();
-    clock.configure(2, 1, voters());
-    // Both peers agree with the writer clock. Their samples stay fresh.
-    let sampling = sample_peers(&clock);
+    clock.lead(2);
     let mut leader = Leader::open(store, Duration::from_millis(100), clock.clone()).await;
     leader.lead(2);
     leader.covered(1, Duration::from_secs(10)).await;
@@ -1028,7 +922,7 @@ async fn a_defragment_gets_the_open_writer_with_its_clock() {
     leader
         .writer()
         .hold_open(Some((reached.clone(), resume.clone())));
-    clock.configure(3, 1, voters());
+    clock.lead(3);
     leader.writer().sync(true, 3, &events);
     reached.notified().await;
     let Some(Open { db, admin, .. }) = leader.writer().open() else {
@@ -1040,7 +934,6 @@ async fn a_defragment_gets_the_open_writer_with_its_clock() {
         .unwrap();
     leader.writer().hold_open(None);
     resume.notify_one();
-    sampling.abort();
     leader.close().await;
 }
 
@@ -1116,7 +1009,7 @@ async fn a_late_reset_of_an_old_writer_task_changes_nothing() {
 
 /// SlateDB's default clock plus a fixed lead, for an admin that adds a late job.
 #[derive(Debug)]
-struct AheadBy(Duration, slatedb_common::clock::DefaultSystemClock);
+pub(super) struct AheadBy(pub Duration, pub slatedb_common::clock::DefaultSystemClock);
 
 impl slatedb_common::clock::SystemClock for AheadBy {
     fn now(&self) -> chrono::DateTime<chrono::Utc> {
@@ -1157,26 +1050,6 @@ async fn jobs(leader: &Leader) -> usize {
     compactions.map_or(0, |compactions| compactions.recent_compactions().count())
 }
 
-/// Keep the samples of peers 2 and 3 fresh, with clocks that agree with `clock`.
-fn sample_peers(clock: &Clock) -> tokio::task::JoinHandle<()> {
-    let clock = clock.clone();
-    tokio::spawn(async move {
-        loop {
-            for peer in [2, 3] {
-                let probe = clock.probe();
-                let now = (clock.mono_ms)();
-                let reply = crate::node::ProbeReply {
-                    nonce: clock::probe_nonce(&probe),
-                    process: peer,
-                    clock_ms: (clock.now_ms)(),
-                };
-                clock.sample(peer, probe, reply, now, now);
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-}
-
 /// SlateDB 0.18.1 reports a refused ID time as an `Invalid` error. It is a clock condition. The
 /// writer opens again at once a few times with no fault, and then counts a clock fault.
 #[test]
@@ -1212,20 +1085,15 @@ fn an_id_time_refusal_opens_the_writer_again_a_few_times() {
     );
 }
 
-/// A leader of three voters whose samples stay fresh, after its first publication.
-async fn sampled_leader() -> (Leader, Clock, tokio::task::JoinHandle<()>) {
+/// A leader of term 2 whose clock the node manages, after its first publication.
+async fn managed_leader() -> (Leader, Clock) {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let clock = clock();
-    clock.configure(2, 1, three_voters());
-    let sampling = sample_peers(&clock);
+    clock.lead(2);
     let mut leader = Leader::open(store, Duration::from_millis(100), clock.clone()).await;
     leader.lead(2);
     leader.covered(1, Duration::from_secs(10)).await;
-    (leader, clock, sampling)
-}
-
-fn three_voters() -> BTreeMap<u64, Option<u64>> {
-    [1, 2, 3].map(|id| (id, Some(id))).into_iter().collect()
+    (leader, clock)
 }
 
 /// End the term of the writer, and open its successor of term 3.
@@ -1234,7 +1102,7 @@ async fn hand_over(leader: &mut Leader, clock: &Clock) {
     let events = leader.events.clone();
     leader.writer().sync(false, 2, &events);
     leader.writer().stop().await;
-    clock.configure(3, 1, three_voters());
+    clock.lead(3);
     leader.writer().sync(true, 3, &events);
     eventually("the successor", async || {
         let slot = leader.writer.open();
@@ -1248,7 +1116,7 @@ async fn hand_over(leader: &mut Leader, clock: &Clock) {
 /// successor's `Db` stays open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_defragment_of_an_ended_term_submits_no_job() {
-    let (mut leader, clock, sampling) = sampled_leader().await;
+    let (mut leader, clock) = managed_leader().await;
     leader.put("before").await;
     leader.covered(2, Duration::from_secs(10)).await;
     let (reached, resume) = (Arc::default(), Arc::default());
@@ -1274,7 +1142,6 @@ async fn a_defragment_of_an_ended_term_submits_no_job() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let successor = leader.writer().open().unwrap().db;
     assert!(successor.status().close_reason.is_none());
-    sampling.abort();
     leader.close().await;
 }
 
@@ -1284,7 +1151,7 @@ async fn a_defragment_of_an_ended_term_submits_no_job() {
 /// fault and no handoff, and it publishes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_late_job_costs_one_reopen_and_no_handoff() {
-    let (mut leader, clock, sampling) = sampled_leader().await;
+    let (mut leader, clock) = managed_leader().await;
     hand_over(&mut leader, &clock).await;
     // Answer each announcement, and keep the highest announced row.
     let (_, stub) = mpsc::channel(1);
@@ -1347,7 +1214,6 @@ async fn a_late_job_costs_one_reopen_and_no_handoff() {
     );
     assert!(!writer.health().handoff_due());
     assert_eq!(writer.health().status()["marked"], false);
-    sampling.abort();
     leader.close().await;
 }
 
@@ -1356,7 +1222,7 @@ async fn a_late_job_costs_one_reopen_and_no_handoff() {
 /// `DataLoss` for corrupt data.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_defragment_job_is_retryable() {
-    let (mut leader, _clock, sampling) = sampled_leader().await;
+    let (mut leader, _clock) = managed_leader().await;
     leader.put("before").await;
     leader.covered(2, Duration::from_secs(10)).await;
     submit_ahead(&leader, Duration::from_secs(3)).await;
@@ -1372,7 +1238,6 @@ async fn a_refused_defragment_job_is_retryable() {
         error.message,
         "etcdserver: a newer compaction job stands above the writer clock; retry"
     );
-    sampling.abort();
     leader.close().await;
 }
 
@@ -1381,7 +1246,7 @@ async fn a_refused_defragment_job_is_retryable() {
 /// term. The reply is the lost-leader error, not `DataLoss`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_gate_that_ends_first_gives_the_lost_leader_reply() {
-    let (mut leader, clock, sampling) = sampled_leader().await;
+    let (mut leader, clock) = managed_leader().await;
     leader.put("before").await;
     leader.covered(2, Duration::from_secs(10)).await;
     let (_term, leadership) = tokio::sync::watch::channel((true, 2));
@@ -1401,14 +1266,13 @@ async fn a_gate_that_ends_first_gives_the_lost_leader_reply() {
         error.message,
         "etcdserver: the leader changed during Defragment; retry"
     );
-    sampling.abort();
     leader.close().await;
 }
 
-/// Sig-Codex, round 3: a stored floor 60 s ahead of the clock refuses the writer before its
-/// open. The writer epoch in the manifest does not move, so no open and no fence happened.
+/// A compaction job 60 s ahead of the clock sets the stored floor. The next writer opens above
+/// the job at once, writes, and publishes, with no clock fault.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_stored_floor_far_ahead_refuses_before_the_open() {
+async fn a_stored_floor_far_ahead_does_not_stop_the_writer() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let mut leader = Leader::open(store, Duration::from_millis(100), clock()).await;
     leader.lead(2);
@@ -1417,29 +1281,14 @@ async fn a_stored_floor_far_ahead_refuses_before_the_open() {
     leader.writer().sync(false, 2, &events);
     leader.writer().stop().await;
     submit_ahead(&leader, Duration::from_secs(60)).await;
-    let source = leader.handles.source.clone();
-    let epoch = || async {
-        let admin = slatedb::admin::Admin::builder(source.state(), source.store.clone()).build();
-        admin
-            .read_manifest(None)
-            .await
-            .unwrap()
-            .unwrap()
-            .writer_epoch()
-    };
-    let before = epoch().await;
     leader.writer().sync(true, 3, &events);
-    let health = leader.writer().health().clone();
-    eventually("the clock refusal", async || {
-        health.status()["last_error_class"] == "clock"
-    })
-    .await;
-    assert_eq!(leader.writer().clock().alarm_name(), Some("behind"));
-    assert!(leader.writer().open().is_none());
-    assert_eq!(
-        epoch().await,
-        before,
-        "the writer opened before its clock check"
+    let index = leader.put("after").await;
+    leader.covered(index, Duration::from_secs(10)).await;
+    let status = leader.writer().status();
+    assert_eq!(status["health"]["faults"], 0, "{status}");
+    assert!(
+        status["clock"]["behind_ms"].as_i64() > Some(50_000),
+        "{status}"
     );
     leader.close().await;
 }
@@ -1483,7 +1332,7 @@ async fn a_data_error_halts_the_writer_and_keeps_the_member() {
     leader.close().await;
 }
 
-fn put(key: &str, value: &str) -> PutRequest {
+pub(super) fn put(key: &str, value: &str) -> PutRequest {
     PutRequest {
         key: key.as_bytes().to_vec(),
         value: value.as_bytes().to_vec(),
@@ -1492,7 +1341,7 @@ fn put(key: &str, value: &str) -> PutRequest {
 }
 
 /// Read every key with a `k` prefix, with a deadline, so a stopped member fails the test.
-async fn keys(server: &Server, serializable: bool) -> Vec<(String, String)> {
+pub(super) async fn keys(server: &Server, serializable: bool) -> Vec<(String, String)> {
     let request = RangeRequest {
         key: b"k".to_vec(),
         range_end: b"l".to_vec(),
@@ -1696,7 +1545,7 @@ impl Cluster {
             config.client_peers = peers.clone();
             config.view_max_age = Duration::from_millis(200);
             config.strict_reconfiguration = false;
-            let (clocks, real) = (clocks.clone(), Clock::system(Duration::ZERO, None).now_ms);
+            let (clocks, real) = (clocks.clone(), Clock::system(None).now_ms);
             config.now_ms = Some(Arc::new(move || {
                 real() + clocks[id as usize].load(std::sync::atomic::Ordering::SeqCst)
             }));
@@ -1732,7 +1581,7 @@ impl Cluster {
         &self.servers[id as usize - 1]
     }
 
-    fn fault(&self, id: u64) -> &FaultStore {
+    pub(super) fn fault(&self, id: u64) -> &FaultStore {
         &self.faults[id as usize - 1]
     }
 

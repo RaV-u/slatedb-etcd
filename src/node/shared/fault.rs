@@ -827,3 +827,7 @@ mod hold_tests;
 #[cfg(test)]
 #[path = "clock_handoff_tests.rs"]
 mod clock_tests;
+
+#[cfg(test)]
+#[path = "clock_skew_tests.rs"]
+mod clock_skew_tests;

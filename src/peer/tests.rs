@@ -49,7 +49,6 @@ async fn server_with(
             store: store.map(str::to_owned),
         },
         refusals: std::sync::Arc::new(crate::api::Refusals::new(refused.clone())),
-        clock: std::sync::Arc::new(|| 0),
         prober: None,
         fault_controls: false,
     });

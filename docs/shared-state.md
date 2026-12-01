@@ -638,15 +638,14 @@ live data size. It does not grow with history or SST count.
 **Become leader at term `t`:**
 
 1. Apply continues into the overlay. Reads and replies continue.
-2. With several voters, wait for the clock samples of a voter majority. Then open the writable
-   `Db` on `shared/state`. The open increments the writer epoch, which fences the old writer
-   (SlateDB `manifest/store.rs:36-51`).
+2. Open the writable `Db` on `shared/state`, with its clock at the stored floor. The open
+   increments the writer epoch, which fences the old writer (SlateDB `manifest/store.rs:36-51`).
 3. When the open completes, check that the member is still the leader at term `t`. If not,
    close the `Db`.
-4. Wait until the local clock passes the floor: the latest of the manifest's
+4. Raise the writer clock to the floor of the opened manifest: the latest of its
    `last_l0_clock_tick`, the time of its newest L0 SST ID, and the time of the newest compaction
    job ID. See [Clocks](#clocks).
-5. Start the materializer and the publisher. Each batch gets a tick within the clock bound.
+5. Start the materializer and the publisher.
 
 Client writes do not wait for steps 2–4. Proposals commit to the log and apply to the overlay at
 once. A slow S3 open grows the overlay until the memory limits apply. The failover test in
@@ -702,91 +701,44 @@ these places:
   (`compacted_gc.rs:200-232`). Retries, polls, and tickers sleep on the clock.
 
 So a leader with a fast clock wrote ticks and SST IDs in the future. Each later leader with a
-correct clock was behind them and refused to write. Two checks, in `node/shared/clock.rs`, keep
-the writer clock near the voter clocks.
+correct clock was behind them, and SlateDB refused its writes.
 
-**Behind.** The floor of a new writer is the latest of `last_l0_clock_tick`, the time of the
-newest L0 SST ID, and the time of the newest compaction job ID. The writer reads it before its
-open, checks its clock against it, and only then starts its clock there and opens. The compactor
-of the new `Db` takes job IDs at once. Step 4 of the leader change waits again for the floor of
-the opened manifest.
+**Rule.** The writer clock of a leader is `max(last, local clock)`, in `node/shared/clock.rs`.
+`last` starts at the floor of the stored state: the latest of `last_l0_clock_tick`, the time of
+the newest L0 SST ID, and the time of the newest compaction job ID. The writer reads the floor
+before its open and raises `last` to the floor of the opened manifest after it. So the clock
+never goes back, and each SlateDB check passes: each one refuses only a time below a stored
+one. A leader whose clock is behind writes at once. Its clock stands still at `last` until the
+local clock passes it. `/status` shows the lag at the writer open as `clock.behind_ms`.
 
-Three writers can still add a job record after that read: the compactor of the old writer,
+Three writers can still add a job record after the floor read: the compactor of the old writer,
 which only the new compactor fences, the new compactor, and a Defragment that a submission
 already started. SlateDB checks no writer epoch at a submission. A Defragment checks the term of
 its writer before each submission. When a late job stands above the clock, SlateDB refuses the
 next ID and closes the `Db`. The writer recognises that refusal and opens again at once in the
 same term, above the job. This costs one reopen and no fault. After three such reopens in a row
-without a publication, the next refusal is a clock fault. The refused job can stay `Running`
-for SlateDB's 30 s worker heartbeat timeout, and compaction waits for it. When L0 is at its limit,
-the next flush waits too, and it can reach the 30 s stall limit. That case ends as a `stalled`
-fault.
-When the clock is over `--max-clock-skew` (default 5 s) behind, the writer does not start. The
-member sets `clock_alarm` to `behind`, exports the lag as
-`slatedb_etcd_shared_clock_skew_milliseconds`, and counts a clock fault.
+without a publication, the next refusal is a clock fault.
 
-**Cap.** The leader posts a probe with a nonce to `/raft/clock` of each voter every 500 ms,
-and once when it takes the lead. The route admits only the cluster and store identity of the
-peer traffic. The voter returns its process and its wall clock.
-
-- The voter read its clock between the send and the reply. The leader keeps one offset per voter
-  to its own monotonic clock, as a window with a low and a high edge. Each projection advances
-  at the leader's monotonic rate.
-- A sample counts for 4 s, eight probe intervals. Its error grows only with the rate difference
-  of two clocks, so several lost replies in a row do not stop the writer.
-- A reply gives no sample when its probe is of an earlier term or another set of voters, when it
-  comes from another process than the voter's current one, or when a newer probe already gave
-  one. A delayed reply thus never replaces a newer sample.
-- With `m` a voter majority, the bound is the `m`-th largest clock of all voters plus
-  `--max-clock-skew`. The leader reads its own clock at each check, with equal edges. For three
-  voters with clocks 40, 100, and 40 and a 5 ms limit, the bound is 45. With 110, 100, and 40 it
-  is 105.
-- The cap of a tick is the bound at the low edges of the peer windows. A leader clock above the
-  bound also at the high edges is measured skew: `clock_alarm` is `ahead`, and `/status` shows
-  `clock.ahead_ms`. This is a diagnostic only. Ticks stay at the cap, and no fault counts.
-- A missing voter counts as one that agrees with the leader. So the skew is measured only when
-  no majority can support the leader clock. Otherwise it is uncertain: ticks stay at the cap,
-  `/status` shows `clock.uncertain`, and no alarm rises.
-- Too few fresh samples mean waiting. A new leader waits for samples before its open, and the
-  materializer waits while samples are missing or the last tick is above the cap. `/status`
-  shows `clock.waiting`, and `slatedb_etcd_shared_writer_clock_waiting` is 1.
-- A wait counts toward the 30 s stall limit only while a batch waits, as other due work does.
-  It then makes a `stalled` fault, not a clock fault. An idle writer waits with no fault.
-- One voter has no probe and no cap. Its writer keeps the SlateDB default clock. When a voter
-  joins in the same term, the writer takes the cap before its next batch, and it keeps the cap
-  until the next open. The node gives the clock the new voters when Raft applies the
-  change, and when a voter process changes.
-
-The writer `Db` uses `clock::Gate` as its SlateDB clock. Before the materializer submits a batch,
-the gate fixes its tick as `max(last, min(now, cap))`. `last` starts at the floor. The gate
-returns exactly that tick until SlateDB wrote the batch, so a later clock jump or sample cannot
-change it. When `last` is above the cap, the batch waits: after an open above the cap, or after
-a backward step of a voter majority. Background work reads `max(last, min(now, cap))`, which
-never steps back, and `last` while samples are missing. Sleeps and tickers keep SlateDB's
-default clock, which follows the monotonic clock.
+**Cost.** Nothing stops a leader with a fast clock from moving the stored time ahead. It stays
+ahead until real time passes it. Until then, SlateDB's age limits are short by that amount: the
+5-minute grace of old manifests and compaction records, the 15-minute lifetime of compactor
+checkpoints that protect input SSTs, and the 10-minute lifetime of reader checkpoints. `view-`
+checkpoints have no lifetime, so follower reads keep their data. A manifest read retries when GC
+deletes the listed object. The test `node::shared::fault::clock_skew_tests` makes a member one
+hour and two minutes fast while a compaction runs. A follower read holds at an SST read. The
+fast writer's GC removes a checkpoint that is live in real time, and a member with a correct
+clock leads again. No acknowledged write is lost, the read returns the exact rows, and writes
+resume. Members need synchronized clocks, for example with NTP.
 
 Each gate belongs to the term of its open. When the member stands down or a new term starts, the
-gate stays at `last`, and no batch gets a tick again. So a flush or a compaction that a stopped
-writer still runs takes no time above the last bound.
-
-The cap alone guarantees that a persisted tick is at most the skew limit above the
-voter-majority clock that the leader estimates at admission, from fresh samples. A voter clock
-that steps back after its sample still counts until a new reply comes. So a fast leader keeps
-the lead and writes at the cap. No client request fails, and no proposal waits for the check. A
-voter outside that majority can still be too far behind to lead. The behind check covers that
-voter at its open.
-
-For example, take relative clocks of +6 s, +4 s, and 0 s, and a 5 s limit. The cap is +9 s, so
-the fast leader writes +6 s. The 0 s candidate must wait or refuse through the behind check. No
-override exists for a tick in the future: the recovery is to wait until real time passes it.
+gate stays at `last`, and no batch goes on. So a flush or a compaction that a stopped writer
+still runs takes no later time. Sleeps and tickers keep SlateDB's default clock, which follows
+the monotonic clock.
 
 **Bootstrap boundary.** A snapshot restore writes its rows before Raft runs
-(`state/shared/restore.rs`, `own`). That writer uses SlateDB's default clock. Its monotonic
-clock only refuses a tick below the manifest tick. No voter check applies, because no term
-exists yet. The restore logs the tick of its checkpoint with the local time. The cap starts with
-the first Raft term, and `Clock::pass` of each leader then waits for the restore tick. A restore
-host clock more than `--max-clock-skew` ahead thus makes each leader refuse to start until real
-time passes the tick. Check the clock of the restore host before a restore.
+(`state/shared/restore.rs`, `own`). That writer uses SlateDB's default clock. The restore logs
+the tick of its checkpoint with the local time. A restore host clock far ahead moves the stored
+time ahead as a fast leader does. Check the clock of the restore host before a restore.
 
 All members must run the same binary version. Mixed binary versions are not supported.
 
@@ -847,9 +799,8 @@ The [operator guide](shared-state-guide.md#operations) lists the behavior of eac
 | No leader for a long time | No process deletes anything |
 | All members restart | Each member installs its base and replays its log |
 | Writer opens in reverse term order | The current leader is fenced, then it opens again |
-| New leader's clock is behind | The writer waits, or refuses and then hands over the lead |
-| Leader's clock is ahead of a voter majority | Ticks stay at the cap. `clock_alarm` is `ahead` |
-| Too few voters answer the clock probe | The writer waits. Batches wait in the overlay |
+| New leader's clock is behind | The writer writes at the stored time. `clock.behind_ms` shows it |
+| Leader's clock is ahead of the other voters | The stored time moves ahead until real time passes |
 | The shared `Db` is lost or corrupted | All members lose state together. Restore from a backup |
 
 ### Read faults
@@ -974,9 +925,6 @@ backend whose calls hang forever with no error can keep old SlateDB workers, bec
 cannot end a pending put. Only a timeout at the object store call bounds them. S3 calls time out
 after 10 s.
 
-A clock refusal counts as a writer fault at once: a clock over `--max-clock-skew` behind the
-floor. The task does not wait for the close of that writer either.
-
 Due storage work that makes no durable progress for 30 s also counts. Each step of the writer
 task has its own timer: the read of the bootstrap marker and claim, the open, the first reads
 of the publisher, a flush, a checkpoint, and its read back. A step that ends restarts the timer
@@ -1040,7 +988,8 @@ snapshot above the held entry. See [Read faults](#read-faults).
 - **Fault domain:** members hold no independent copies. A writer bug or an object loss
   affects all members. HashKV can still detect divergent apply, but not storage corruption.
 - **Isolation:** every voter can write the shared prefix.
-- **Clocks:** writes and leader changes depend on bounded clock skew between hosts.
+- **Clocks:** a host with a fast clock moves the stored writer time ahead. SlateDB GC and
+  checkpoint lifetimes are then short until real time passes it.
 - **Object store:** every cluster, also a single member, needs an S3-compatible store.
 
 ## Alternatives considered
@@ -1075,7 +1024,7 @@ snapshot above the held entry. See [Read faults](#read-faults).
   election. Also restart three voters after the first checkpoint with no membership change.
 - **Idle and leaderless runs:** stop writes, or stop all voters, for longer than every retention
   window. Then restart members and add a learner.
-- **Clocks:** skew host clocks in DST. Check the writer wait, the skew limit, and GC.
+- **Clocks:** skew host clocks in DST. Check that the writer clock never goes back, and GC.
 - **Invariants in DST:** each member's view at `S` equals a reference state at `S`, and HashKV
   agrees on all members. No read returns a value that the reference does not hold.
 - **Integration:** three members on RustFS or MinIO. Run the linearizability checks during kill,

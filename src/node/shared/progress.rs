@@ -5,9 +5,16 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
-use super::{clock, Hold};
+use super::Hold;
 #[cfg(test)]
 use anyhow::Result;
+
+/// Tests: a pause of `wrote`. It sends on the first and waits on the second.
+#[cfg(test)]
+pub(super) type ReadHold = (
+    std::sync::mpsc::SyncSender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
 
 /// Progress that the materializer, the publisher, and flush waiters share.
 pub(in crate::node) struct Progress {
@@ -18,7 +25,7 @@ pub(in crate::node) struct Progress {
     /// Tests: the next `wrote` takes the pair. It sends on the first and waits on the second
     /// before it changes the progress.
     #[cfg(test)]
-    pub(super) hold: Mutex<Option<clock::ReadHold>>,
+    pub(super) hold: Mutex<Option<ReadHold>>,
     /// Tests: the next writer task takes the pair before its reset. It notifies the first and
     /// waits for the second.
     #[cfg(test)]

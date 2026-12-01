@@ -441,26 +441,6 @@ async fn a_slow_prev_kv_catch_up_makes_progress() {
     server.shutdown().await.unwrap();
 }
 
-#[tokio::test]
-async fn a_new_writer_waits_for_its_clock_and_refuses_a_large_skew() {
-    use std::sync::atomic::Ordering;
-    let clock = Clock::system(Duration::from_secs(5), None);
-    // The manifest clock is 300 ms ahead. The writer waits until the local clock passes it.
-    let started = Instant::now();
-    assert!(clock.pass((clock.now_ms)() + 300).await);
-    assert!(started.elapsed() >= Duration::from_millis(250));
-    assert!(!clock.alarm.load(Ordering::Relaxed));
-    // A clock 10 s behind does not start the writer, and it raises the alarm.
-    let started = Instant::now();
-    assert!(!clock.pass((clock.now_ms)() + 10_000).await);
-    assert!(started.elapsed() < Duration::from_secs(1));
-    assert!(clock.alarm.load(Ordering::Relaxed));
-    assert!(clock.skew.load(Ordering::Relaxed) >= 9_000);
-    // A later check within the limit clears the alarm.
-    assert!(clock.pass((clock.now_ms)() - 1).await);
-    assert!(!clock.alarm.load(Ordering::Relaxed));
-}
-
 /// The open of an older term finishes after the current leader's open and fences it. The
 /// current leader opens its writer again, and its overlay batches still reach a checkpoint.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -481,7 +461,7 @@ async fn a_fenced_leader_opens_its_writer_again() {
     state.seed_for_test(1).await.unwrap();
     let handles = state.shared_handles();
     let (events, mut announced) = mpsc::channel(64);
-    let clock = Clock::system(Duration::from_secs(5), None);
+    let clock = Clock::system(None);
     let mut writer = new_writer(&handles, Duration::from_millis(50), clock);
     writer.sync(true, 2, &events);
     writer.progress().wait_written(1).await.unwrap();
@@ -615,7 +595,7 @@ pub(super) async fn stranded_checkpoint_on(
 pub(super) const STRANDED_AGE: Duration = Duration::from_millis(50);
 
 fn clock() -> Clock {
-    Clock::system(Duration::from_secs(5), None)
+    Clock::system(None)
 }
 
 /// The next writer has no writes. It announces the stranded checkpoint, and Raft drops the
@@ -1431,7 +1411,7 @@ async fn an_old_term_task_end_is_not_a_failure() {
     .unwrap();
     let handles = state.shared_handles();
     let (events, _announced) = mpsc::channel(64);
-    let clock = Clock::system(Duration::from_secs(5), None);
+    let clock = Clock::system(None);
     let mut leader = new_writer(&handles, Duration::from_millis(50), clock);
     leader.sync(true, 2, &events);
     leader.sync(false, 2, &events);
