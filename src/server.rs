@@ -471,7 +471,6 @@ impl Server {
         self.config.peer_listen.unwrap_or(self.config.listen)
     }
 
-    /// Get the local client endpoint. Remote hosts must use the advertised client URL.
     /// Tests: hold apply while `held` is true. Raft still commits entries, but no job that
     /// changes the state or prepares puts starts. Release the hold before `shutdown`.
     #[cfg(test)]
@@ -479,6 +478,7 @@ impl Server {
         self.apply_hold.send_replace(held);
     }
 
+    /// Get the local client endpoint. Remote hosts must use the advertised client URL.
     pub fn client_url(&self) -> String {
         let scheme =
             if self.config.client_tls.cert.is_some() || self.config.client_tls.auto_tls.is_some() {
