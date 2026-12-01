@@ -64,6 +64,8 @@ mod tests;
 
 pub type Response = oneshot::Sender<Result<Value, ApiError>>;
 pub type KvResponse = oneshot::Sender<Result<KvReply, ApiError>>;
+/// etcd's default `--max-request-bytes`: the largest proposal of a client write.
+pub(crate) const MAX_REQUEST_BYTES: usize = 1536 * 1024;
 /// Typed lease reply. It skips the JSON round trip on the KeepAlive path.
 pub type LeaseResponse = oneshot::Sender<Result<crate::mvcc::Outcome<LeaseReply>, ApiError>>;
 
@@ -827,6 +829,11 @@ impl Node {
             event => (None, event),
         };
         let event = match event {
+            Event::Kv(request, tx) if self.too_large(&request, credentials.as_ref()) => {
+                let result = Err(crate::mvcc::KvError::invalid("request is too large"));
+                let _ = tx.send(Ok(KvReply::Owned(crate::mvcc::Outcome { result })));
+                return Ok(());
+            }
             Event::Kv(request, tx) if crate::mvcc::batchable_put(&request) => {
                 return self.queue_put(request, credentials, tx);
             }
@@ -1469,6 +1476,40 @@ impl Node {
                 );
             }
         }
+    }
+
+    /// Whether etcd refuses `request` as too large. etcd checks each write that it proposes, and
+    /// a Txn whose immediate branches hold only Ranges is no proposal. The proposal adds a
+    /// request header: the request ID, and with Auth the user name and the auth revision.
+    fn too_large(
+        &self,
+        request: &RequestOp,
+        credentials: Option<&crate::auth::Credentials>,
+    ) -> bool {
+        use crate::proto::etcdserverpb::request_op::Request as Op;
+        use prost::encoding::encoded_len_varint as varint;
+        let read = match &request.request {
+            Some(Op::RequestRange(_)) => true,
+            Some(Op::RequestTxn(txn)) => txn
+                .success
+                .iter()
+                .chain(&txn.failure)
+                .all(|op| matches!(op.request, Some(Op::RequestRange(_)))),
+            _ => false,
+        };
+        if read {
+            return false;
+        }
+        // The request ID is a 64-bit varint. Count its maximum width, 10 bytes: an etcd ID
+        // can be shorter, so etcd can accept a request a few bytes larger than this check.
+        let mut header = 1 + 10;
+        let auth = &self.state.auth;
+        if let Some(user) = credentials.and_then(|c| auth.identity(c).ok()) {
+            header += 1 + varint(user.len() as u64) + user.len();
+            header += 1 + varint(auth.revision);
+        }
+        let proposal = request.encoded_len() + 2 + varint(header as u64) + header;
+        proposal > MAX_REQUEST_BYTES
     }
 
     fn error(&self, message: &str) -> ApiError {

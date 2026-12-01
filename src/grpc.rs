@@ -85,6 +85,47 @@ pub(crate) struct Servers {
 /// Range of a large prefix succeeds as it does on etcd.
 pub(crate) const MAX_RANGE_RESPONSE_BYTES: usize = i32::MAX as usize;
 
+/// The largest KV message that etcd's gRPC server receives: its 1.5 MiB `--max-request-bytes`
+/// plus 512 KiB of gRPC overhead. The node checks the 1.5 MiB limit on each proposed write.
+const MAX_REQUEST_MESSAGE_BYTES: usize = crate::node::MAX_REQUEST_BYTES + 512 * 1024;
+
+/// Give a message that is over the decode limit grpc-go's status. Tonic answers `OutOfRange`,
+/// and etcd's gRPC server answers `ResourceExhausted` with this text.
+pub(crate) fn map_oversize<B>(mut response: axum::http::Response<B>) -> axum::http::Response<B> {
+    let headers = response.headers();
+    if headers
+        .get("grpc-status")
+        .is_none_or(|status| status != "11")
+    {
+        return response;
+    }
+    let Some(encoded) = headers.get("grpc-message").and_then(|m| m.to_str().ok()) else {
+        return response;
+    };
+    // Tonic percent-encodes the message, for example each space as `%20`.
+    let message = encoded
+        .replace("%20", " ")
+        .replace("%2C", ",")
+        .replace("%3A", ":");
+    let size = |prefix: &str| {
+        let rest = message.split(prefix).nth(1)?;
+        rest.split(' ').next()?.parse::<u64>().ok()
+    };
+    let (Some(found), Some(limit)) = (
+        size("decoded message length too large: found "),
+        size("the limit is: "),
+    ) else {
+        return response;
+    };
+    let text = format!("grpc: received message larger than max ({found} vs. {limit})");
+    let headers = response.headers_mut();
+    headers.insert("grpc-status", axum::http::HeaderValue::from_static("8"));
+    if let Ok(value) = axum::http::HeaderValue::from_str(&text) {
+        headers.insert("grpc-message", value);
+    }
+    response
+}
+
 impl Servers {
     pub(crate) fn new(
         member: u64,
@@ -102,7 +143,7 @@ impl Servers {
                 .max_encoding_message_size(64 * 1024 * 1024),
             auth: auth_server::AuthServer::new(service.clone()),
             kv: KvServer::new(service.clone())
-                .max_decoding_message_size(1536 * 1024)
+                .max_decoding_message_size(MAX_REQUEST_MESSAGE_BYTES)
                 .max_encoding_message_size(MAX_RANGE_RESPONSE_BYTES),
             lease: lease_server::LeaseServer::new(service.clone()),
             watch: watch_server::WatchServer::new(service)
@@ -120,6 +161,10 @@ impl Servers {
             .route_service("/etcdserverpb.KV/{*method}", self.kv)
             .route_service("/etcdserverpb.Lease/{*method}", self.lease)
             .route_service("/etcdserverpb.Watch/{*method}", self.watch)
+            // The same status mapping as `app::App`, for callers of this router.
+            .layer(axum::middleware::map_response(
+                |response: axum::response::Response| async move { map_oversize(response) },
+            ))
     }
 }
 
@@ -183,11 +228,6 @@ impl Service {
         credentials: crate::auth::Credentials,
     ) -> Result<ResponseOp, Status> {
         let request = RequestOp { request: Some(op) };
-        if request.encoded_len() > 1536 * 1024 {
-            return Err(Status::resource_exhausted(
-                "etcdserver: request is too large",
-            ));
-        }
         mvcc::validate(&request).map_err(|e| e.status())?;
         if let Some(response) = self.local_read(&request, &credentials).await? {
             return Ok(response);
@@ -423,6 +463,45 @@ impl Kv for Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review of #225: the public router maps an oversize KV message to grpc-go's status, as
+    /// `app::App` does. etcd answers `ResourceExhausted` above 2 MiB.
+    #[tokio::test]
+    async fn the_router_answers_an_oversize_message_as_etcd() {
+        let (events, _receiver) = mpsc::channel(4);
+        let router = service(
+            1,
+            events,
+            &BTreeMap::new(),
+            crate::auth::TokenIssuer::parse("simple").unwrap(),
+            crate::tls::Transport::default(),
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut kv = crate::proto::etcdserverpb::kv_client::KvClient::new(channel)
+            .max_encoding_message_size(8 << 20);
+        let put = PutRequest {
+            key: b"k".to_vec(),
+            value: vec![b'v'; 2 << 20],
+            ..Default::default()
+        };
+        let status = kv.put(put).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status:?}");
+        assert!(
+            status
+                .message()
+                .starts_with("grpc: received message larger than max ("),
+            "{status:?}"
+        );
+        assert!(status.message().ends_with(" vs. 2097152)"), "{status:?}");
+    }
 
     /// Start a LIST through the KV handler and take the reply sender the node would hold.
     async fn start_range() -> (
