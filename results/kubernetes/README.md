@@ -51,17 +51,16 @@ against slatedb-etcd and etcd v3.6.5. kube-apiserver runs in each test process.
 | Backend | Top-level pass | Fail | Skip |
 | --- | --- | --- | --- |
 | etcd v3.6.5 | 527 | 2 | 4 |
-| slatedb-etcd | 523 | 6 | 4 |
+| slatedb-etcd at 5e41fe3 | 523 | 6 | 4 |
 
-Five top-level tests (6 leaf cases) failed only on slatedb-etcd. One KMS timing test failed only
-on etcd, and passed on a second run. The tracing test failed on both. The net difference is 4.
-
-The 5 slatedb-etcd failures have one cause. slatedb-etcd rejects a request of 1.5 MiB to 2 MiB
-with a gRPC `OutOfRange` error. etcd returns `InvalidArgument` "etcdserver: request is too large",
-and kube-apiserver then retries the write without `managedFields`.
+In this run, at 5e41fe3, 5 top-level tests (6 leaf cases) failed only on slatedb-etcd. It rejected a
+request of 1.5 MiB to 2 MiB with a gRPC `OutOfRange` error, and kube-apiserver did not retry the
+write. #225 returns etcd's `InvalidArgument` "etcdserver: request is too large". Seven tests ran
+again at beaa1ab: these 5, plus the KMS and tracing tests. The 5 passed on both backends. In the
+main run, one KMS timing test failed only on etcd, and passed on a second run. The tracing test
+failed on both.
 
 ## Open work
 
-- Rerun the five affected integration tests after #225.
 - Run the conformance tests on a k3s cluster with two or more nodes.
 - Run kind and kubeadm with an external slatedb-etcd cluster.
