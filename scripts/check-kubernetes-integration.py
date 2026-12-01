@@ -256,7 +256,7 @@ def sha256(path):
 def git(kubernetes, *arguments):
     # Do not refresh the index of the checkout.
     result = subprocess.run(["git", "--no-optional-locks", *arguments], cwd=kubernetes,
-                            capture_output=True, text=True)
+                            capture_output=True, encoding="utf-8", errors="surrogateescape")
     if result.returncode != 0:
         raise SystemExit(f"git {' '.join(arguments)} failed in {kubernetes}: "
                          f"{result.stderr.strip()}")
@@ -275,8 +275,16 @@ def check_source(kubernetes, packages):
                          f"found {commit}")
     directories = tuple(f"test/integration/{package}/" for package in packages)
     dirty = []
-    for line in git(kubernetes, "status", "--porcelain=v1", "--untracked-files=all").splitlines():
-        status, path = line[:2], line[3:]
+    # With -z, git does not quote the paths, for example a path with non-ASCII characters.
+    entries = iter(git(kubernetes, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+                   .split("\0"))
+    for entry in entries:
+        if not entry:
+            continue
+        status, path = entry[:2], entry[3:]
+        if "R" in status or "C" in status:
+            # The next entry is the source path of a rename or a copy.
+            path = f"{next(entries, '')} -> {path}"
         if status != "??":
             dirty.append(f"changed: {path}")
         elif path.startswith(directories):

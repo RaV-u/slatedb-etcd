@@ -292,6 +292,16 @@ class Source(Fixture):
         (self.kubernetes / "test/integration/good/added_test.go").write_text("package x\n")
         self.assertIn("untracked: test/integration/good/added_test.go", self.refused())
 
+    def test_added_test_file_with_a_non_ascii_name_is_refused(self):
+        # Without -z, git quotes this path, and the quoted path does not match the directory.
+        (self.kubernetes / "test/integration/good/café_test.go").write_text("package x\n")
+        self.assertIn("untracked: test/integration/good/café_test.go", self.refused())
+
+    def test_renamed_test_file_is_refused(self):
+        self.git("mv", "test/integration/other/b_test.go", "test/integration/other/c_test.go")
+        self.assertIn("changed: test/integration/other/b_test.go -> "
+                      "test/integration/other/c_test.go", self.refused())
+
 
 if __name__ == "__main__":
     unittest.main()
