@@ -4,7 +4,15 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from check_public import check_local_links
+import importlib.util
+
+check_public_path = Path(__file__).with_name("check-public.py")
+spec = importlib.util.spec_from_file_location("check_public", check_public_path)
+if spec is None or spec.loader is None:
+    raise RuntimeError(f"Cannot load {check_public_path}")
+check_public = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(check_public)
+check_local_links = check_public.check_local_links
 
 
 class PublicLinkTests(unittest.TestCase):
