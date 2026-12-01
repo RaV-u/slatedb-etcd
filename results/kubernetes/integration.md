@@ -7,6 +7,10 @@ starts both backends and runs the packages.
 
 ## Result
 
+A [rerun after #225](#rerun-after-225) ran seven tests at commit beaa1ab on both backends: the 5
+service-only failures of the main run, plus the KMS and tracing tests. All 5 passed on both. The
+rest of this report describes the main run at commit 5e41fe3.
+
 Seven top-level tests failed on etcd or on the service:
 
 - 5 top-level tests (6 leaf cases) failed only on the service. They have one cause. The service
@@ -103,6 +107,8 @@ The scheduler subpackages did not run.
 
 ## Service-only failures
 
+#225 fixed these failures. This section and its cause describe commit 5e41fe3.
+
 Each test failed with a Tonic decode error. The two `controlplane` cases got:
 
 ```text
@@ -194,6 +200,36 @@ and one skip at the top level, and 2,049 leaf passes and 23 leaf skips.
 | ttlcontroller | 1/0/0 | 1/0/0 |
 | service | 23/0/0 | 23/0/0 |
 | endpoints | 5/0/0 | 5/0/0 |
+
+## Rerun after #225
+
+On December 1, 2026, the script ran the 5 service-only tests on service commit beaa1ab, with new
+clusters. It used the same Kubernetes checkout, etcd binary, Go version, and host as the main run.
+Release build, binary SHA-256 `ca09fabb177d4d03f95b03fb96a18fa36a13aa8a7e6e22688c82952b8a2fdf36`.
+
+| Package | Test | etcd | Service |
+| --- | --- | --- | --- |
+| controlplane | `TestObjectSizeResponses` (7 leaf cases) | pass | pass |
+| apiserver/apply | `TestCreateVeryLargeObject` | pass | pass |
+| apiserver/apply | `TestUpdateVeryLargeObject` | pass | pass |
+| apiserver/apply | `TestPatchVeryLargeObject` | pass | pass |
+| apiserver/apply | `TestPatchVeryLargeObjectCBORApply` | pass | pass |
+| controlplane/transformation | `TestKMSv2ProviderKeyIDStaleness` (2 leaf cases) | pass | pass |
+| apiserver/tracing | `TestAPIServerTracing` (6 leaf cases) | fail | fail |
+
+Both backends returned `etcdserver: request is too large` for the large requests. The KMS and
+tracing tests ran again for reference. The tracing test failed on both backends with
+`Timed out waiting for trace`, as in the main run.
+
+```sh
+tests='TestObjectSizeResponses|TestCreateVeryLargeObject|TestUpdateVeryLargeObject'
+tests+='|TestPatchVeryLargeObject|TestPatchVeryLargeObjectCBORApply'
+tests+='|TestKMSv2ProviderKeyIDStaleness|TestAPIServerTracing'
+python3 scripts/rustfs_fixture.py -- python3 scripts/check-kubernetes-integration.py \
+  --kubernetes "$K8S" --etcd "$ETCD" --work "$WORK" \
+  --packages controlplane,apiserver/apply,controlplane/transformation,apiserver/tracing \
+  --run "^($tests)$"
+```
 
 ## Reproduce
 
