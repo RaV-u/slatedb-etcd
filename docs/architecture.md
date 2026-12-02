@@ -540,7 +540,7 @@ truncation. This follows etcd, where the Raft snapshot holds metadata and bbolt 
 A manual checkpoint request waits for the Raft commit index observed when the request arrived.
 It returns when the member's base covers that index. A leader sends the base record when Raft
 requests a snapshot that local storage cannot supply. The follower opens the named checkpoint.
-No data copy takes place. See [shared state](shared-state.md#install).
+The leader sends no data. See [shared state](shared-state.md#install).
 The checkpoint job reads the base membership for the ConfState of the record. It scans no rows.
 A blocking worker writes and syncs each local snapshot record under a unique temporary name.
 The WAL worker renames the record and syncs its directory before it publishes the reference.
@@ -736,7 +736,7 @@ Membership changes use Raft configuration entries. Only one configuration change
 Apply validates the change again and produces either the new configuration or a no-op.
 The Raft owner applies that configuration before advancing its applied index.
 Each membership change triggers a checkpoint with the configuration at that snapshot's index.
-A new member receives a snapshot record that names a `view-` checkpoint. It copies no data.
+A new member receives a snapshot record that names a `view-` checkpoint, not the data.
 A new learner starts with an empty configuration and installs a membership snapshot before replay.
 Durable membership takes precedence over startup transport addresses after recovery.
 Peer updates publish the member name and client URLs through the trusted Raft transport.

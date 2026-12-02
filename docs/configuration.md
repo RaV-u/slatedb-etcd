@@ -145,7 +145,7 @@ Native backups and `Maintenance.Snapshot` stream from a pinned checkpoint with b
 The image has no size limit, but each row has a 64 MiB limit. The overlay segments that backups
 keep after a base switch count against `--overlay-max-bytes`; see
 [administration](administration.md#maintenance-and-storage).
-A peer snapshot names a checkpoint of the shared database. It copies no data.
+A peer snapshot names a checkpoint of the shared database. The leader sends no data.
 See [log pool accounting](architecture.md#bounded-log-pools) for admission and recovery rules.
 
 ## Automatic compaction
