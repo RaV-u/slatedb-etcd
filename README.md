@@ -1,9 +1,9 @@
 # slatedb-etcd
 
 **An etcd v3 compatible server that keeps one copy of its state in S3.**
-Existing etcd clients work without change. A new follower opens a shared checkpoint in S3, so
-the leader sends it no data. The server is written in Rust with `raft-rs`, `raft-engine`, and
-SlateDB.
+Existing etcd clients work without change. A new follower gets a checkpoint name from the leader
+and reads the database from S3. The server is written in Rust with `raft-rs`, `raft-engine`,
+and SlateDB.
 
 > [!WARNING]
 > **Early development.** APIs, flags, and on-disk, S3, and backup formats can change in any

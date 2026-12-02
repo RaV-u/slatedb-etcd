@@ -540,7 +540,7 @@ truncation. This follows etcd, where the Raft snapshot holds metadata and bbolt 
 A manual checkpoint request waits for the Raft commit index observed when the request arrived.
 It returns when the member's base covers that index. A leader sends the base record when Raft
 requests a snapshot that local storage cannot supply. The follower opens the named checkpoint.
-The leader sends no data. See [shared state](shared-state.md#install).
+The snapshot holds no database image. See [shared state](shared-state.md#install).
 The checkpoint job reads the base membership for the ConfState of the record. It scans no rows.
 A blocking worker writes and syncs each local snapshot record under a unique temporary name.
 The WAL worker renames the record and syncs its directory before it publishes the reference.
