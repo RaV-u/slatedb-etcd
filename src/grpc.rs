@@ -16,7 +16,7 @@ mod lease;
 mod maintenance;
 mod watch;
 #[cfg(test)]
-pub(crate) use watch::MAX_WAITING_CREATES;
+pub(crate) use watch::{MAX_WAITING_CREATES, PARTIAL_PAGE_STOPS};
 
 use crate::mvcc::{self, Outcome};
 use crate::node::Event;
