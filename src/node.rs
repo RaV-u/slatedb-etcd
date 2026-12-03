@@ -193,6 +193,8 @@ pub struct NodeOptions {
     /// The most learners that a member add can leave. Each proposal carries it, so apply uses
     /// the proposer's value on every member.
     pub max_learners: u32,
+    /// This member is a read replica and stops if it is a voter. See `--replica`.
+    pub replica: bool,
     pub join: bool,
     pub client_peers: BTreeMap<u64, String>,
     pub transport: crate::tls::Transport,
@@ -748,6 +750,7 @@ impl Node {
             self.raw.raft.term,
             self.raw.raft.leader_id,
         );
+        self.check_replica()?;
         self.campaign_alone()?;
         loop {
             let mut step_responses = vec![];
@@ -1030,6 +1033,8 @@ impl Node {
                 )?;
             }
             Event::Step(message, response) => {
+                // A leadership transfer can come before the tick after a membership change.
+                self.check_replica()?;
                 if self.options.join
                     && self.state.applied == 0
                     && self.raw.store().snapshot_index() == 0
