@@ -184,6 +184,8 @@ pub struct NodeOptions {
     pub log_file_bytes: u64,
     pub log_memory: LogMemory,
     pub state_cache: crate::state::StateCache,
+    /// The directory of the SST disk cache. `None` uses `dir`. See `ServerConfig`.
+    pub state_disk_cache_dir: Option<PathBuf>,
     pub quota_bytes: i64,
     /// Quota usage fraction that raises the early warning. Zero disables the warning.
     pub quota_warning_fraction: f64,
@@ -269,6 +271,8 @@ const MAX_UNCOMMITTED_BYTES: usize = 2 * log::MAX_BYTES;
 const MAX_PENDING: usize = 1024;
 
 pub struct Node {
+    /// The lock of the SST disk cache directory while the cache is enabled. See `lock_disk_cache`.
+    _disk_cache_lock: Option<std::fs::File>,
     pub(crate) metrics: std::sync::Arc<crate::metrics::Member>,
     /// The cluster and the shared store that this member names on its peer traffic.
     peer: crate::peer::Identity,
@@ -405,9 +409,19 @@ impl Node {
             record: crate::state::shared::Record::of(storage.recovery_snapshot())?,
             store_id: None,
         };
+        // Two members must not share a disk cache: each evicts by its own count of the files.
+        let disk_cache_lock = (options.state_cache.disk_bytes > 0)
+            .then(|| {
+                crate::state::shared::lock_disk_cache(
+                    options.state_disk_cache_dir.as_deref(),
+                    &options.dir,
+                )
+            })
+            .transpose()?;
         let mut state = StateMachine::open_bound(
             &options.object_store,
             &options.dir,
+            options.state_disk_cache_dir.as_deref(),
             &options.cluster_id,
             options.id,
             options.state_cache,
@@ -553,6 +567,7 @@ impl Node {
             auto_compaction::AutoCompaction::new(retention, Instant::now(), applied.revision)
         });
         let mut node = Self {
+            _disk_cache_lock: disk_cache_lock,
             auto_compaction,
             quota_warned: false,
             #[cfg(test)]
