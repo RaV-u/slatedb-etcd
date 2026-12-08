@@ -632,6 +632,12 @@ impl Publication {
     }
 
     /// Create the checkpoint of `last`, check its membership, and write the bootstrap marker.
+    ///
+    /// The reads of the new checkpoint retry a storage error. A base reader retries each store
+    /// call only three times, and a writer that failed here would have to write its overlay
+    /// again although its checkpoint exists. The watchdog bounds the retries: a store that
+    /// stays down for `fault::STALL` ends the writer.
+    ///
     /// Return the checkpoint with its row `F` and its open base, or `None` when it has no
     /// membership. The caller keeps the base live until the node handles the announcement, so
     /// the leader can offer it to its own base switch. See `Writer::offer_own`.
@@ -653,9 +659,14 @@ impl Publication {
         health.progressed();
         self.published = last;
         // A pending L0 commit can land first, so `F` comes from the checkpoint itself.
-        let base = source.open_base(checkpoint.id).await?;
+        let base = while_unavailable(|| source.open_base(checkpoint.id)).await?;
         health.progressed();
-        if base.get(crate::cluster::KEY).await?.is_none() {
+        let members = while_unavailable(|| async {
+            #[cfg(test)]
+            crate::state::shared::injected_outage(&source.unavailable_member_reads)?;
+            Ok(base.get(crate::cluster::KEY).await?)
+        });
+        if members.await?.is_none() {
             tracing::error!(checkpoint = %checkpoint.id, "a view checkpoint has no membership");
             admin.delete_checkpoint(checkpoint.id).await?;
             return Ok(None);
@@ -680,6 +691,28 @@ impl Publication {
         reported: &HashSet<uuid::Uuid>,
     ) -> Result<()> {
         crate::state::shared::retain(admin, source, reported, KEEP_CHECKPOINTS, self.epoch).await
+    }
+}
+
+/// Run `call` again while it fails with a storage error, after 100 ms and then up to 1 s.
+async fn while_unavailable<T, F, Fut>(mut call: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut wait = Duration::from_millis(100);
+    loop {
+        match call().await {
+            Err(error) if fault::classify(&error) == fault::Fault::Unavailable => {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    "a read of the new checkpoint failed; retry"
+                );
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(1));
+            }
+            result => return result,
+        }
     }
 }
 
