@@ -9,28 +9,15 @@ use crate::proto::etcdserverpb::{PutRequest, RangeRequest};
 use crate::state::shared::Record;
 use crate::state::{StateRead, StateScan};
 
-/// A digest of every `data/` and `etcd/` row of a state. The length of each key and value comes
-/// before it. Derived meta rows differ between storage modes, so the digest leaves them out.
-async fn rows_digest(state: &impl StateRead) -> std::result::Result<u32, slatedb::Error> {
-    let mut digest = 0;
-    for prefix in [&b"data/"[..], b"etcd/"] {
-        let mut scan = state.scan_under(prefix, &Default::default()).await?;
-        while let Some(row) = scan.next().await? {
-            for part in [&row.key, &row.value] {
-                digest = crc32c::crc32c_append(digest, &(part.len() as u64).to_be_bytes());
-                digest = crc32c::crc32c_append(digest, part);
-            }
-        }
-    }
-    Ok(digest)
-}
-
 #[path = "shared/dst_clock.rs"]
 mod clocks;
 #[path = "shared/dst_tests.rs"]
 mod coverage;
+#[path = "shared/dst_delete.rs"]
+mod deletes;
 #[path = "shared/dst_reference.rs"]
 mod reference;
+use reference::rows_digest;
 
 /// The overlay limit of the shared schedules. A member pauses apply above twice its limit, and a
 /// leader refuses client writes above it. Member 3 has a quarter of the limit, so it can wait
@@ -87,6 +74,8 @@ struct Simulation {
     installed_snapshots: u64,
     /// Every value that a client proposed. A read must not return another value.
     proposed: BTreeSet<(String, String)>,
+    /// The deletes of the clients, and each Put that the cluster acknowledged.
+    deletes: deletes::Deletes,
     /// Shared mode: the one object store of all members.
     shared: std::sync::Arc<crate::object::faults::FaultStore>,
     /// Shared mode and quota checks: the state that applies the committed entries in order.
@@ -230,6 +219,7 @@ impl Simulation {
             trace: vec![],
             installed_snapshots: 0,
             proposed: BTreeSet::new(),
+            deletes: Default::default(),
             shared: std::sync::Arc::new(crate::object::faults::FaultStore::new(
                 std::sync::Arc::new(slatedb::object_store::memory::InMemory::new()),
             )),
@@ -450,7 +440,9 @@ impl Simulation {
                         });
                     }
                     self.trace.push(format!("ack {}", request.key));
-                    self.acknowledged.insert(request.key, request.value);
+                    if self.deletes.record(&request.key, &request.value, revision) {
+                        self.acknowledged.insert(request.key, request.value);
+                    }
                 }
                 Ok(Err(_)) | Err(oneshot::error::TryRecvError::Closed) => {}
                 Err(oneshot::error::TryRecvError::Empty) => pending.push(request),
@@ -1098,6 +1090,7 @@ impl Simulation {
         self.requests.clear();
         self.reads.clear();
         self.revisions.clear();
+        self.deletes.drop_clients();
         self.trace.push("drop clients".into());
         self.drive().await;
     }
@@ -1127,11 +1120,12 @@ impl Simulation {
             }
             let leader = sim.leader();
             match sim.choose(35) {
-                0..=10 => {
+                0..=9 => {
                     for _ in 0..4 {
                         sim.deliver(true).await;
                     }
                 }
+                10 => sim.propose_delete().await,
                 11..=12 => {
                     let id = sim.choose(3) as u64 + 1;
                     // Ticks are rare here, so without this no member campaigns after a crash.
@@ -1339,6 +1333,9 @@ impl Simulation {
                 if round % 2 == 0 {
                     sim.propose_noop().await;
                 }
+                if round % 4 == 1 {
+                    sim.propose_delete().await;
+                }
                 sim.view_read().await;
             }
             for _ in 0..30 {
@@ -1390,6 +1387,7 @@ impl Simulation {
                 "seed {seed}: lost acknowledged {key}={value}"
             );
         }
+        sim.assert_durable().await;
         for (_, mut writer) in writers {
             writer.close().await;
         }
