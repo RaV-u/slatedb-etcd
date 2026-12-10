@@ -42,7 +42,7 @@ Use the inventory to check dashboards before deployment. An absent series repres
 | Backend | Logical bytes, size, quota, explicit state flushes, backups, hashes, and defrag |
 | MVCC | Current and compacted revisions, applied puts, deleted ranges, and Put bytes |
 | Watch | Open streams, active watchers, and events sent |
-| Lease | Grants, successful renewals, revocations, and granted TTL |
+| Lease | Grants, successful renewals on the serving leader, revocations, and granted TTL |
 | gRPC | Calls, messages, status, payload bytes, client version, and optional handling time |
 | Peers | Peer state, disconnects, failed sends, payload bytes, and sampled round trips |
 
