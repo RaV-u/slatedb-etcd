@@ -2,16 +2,7 @@ use super::*;
 use crate::proto::etcdserverpb::request_op::Request as Op;
 use crate::proto::etcdserverpb::response_op::Response as Resp;
 use crate::proto::etcdserverpb::{DeleteRangeRequest, PutRequest, RangeRequest};
-
-fn put(key: &[u8], value: &[u8]) -> RequestOp {
-    RequestOp {
-        request: Some(Op::RequestPut(PutRequest {
-            key: key.to_vec(),
-            value: value.to_vec(),
-            ..Default::default()
-        })),
-    }
-}
+use crate::state::shared::tests::put;
 
 async fn read(state: &StateMachine, key: &[u8], revision: i64) -> Outcome {
     state
@@ -657,6 +648,9 @@ fn slatedb_settings_bound_compaction_buffers() {
     assert_eq!(settings.flush_interval, None);
     assert_eq!(settings.max_unflushed_bytes, defaults.max_unflushed_bytes);
     assert_eq!(settings.l0_sst_size_bytes, defaults.l0_sst_size_bytes);
+    // L0 uploads must not wait for one slow compaction (#210).
+    assert!(settings.l0_max_ssts_per_key > defaults.l0_max_ssts_per_key);
+    assert_eq!(settings.l0_max_ssts, settings.l0_max_ssts_per_key);
     let worker = settings
         .compactor_options
         .as_ref()
@@ -667,6 +661,34 @@ fn slatedb_settings_bound_compaction_buffers() {
         worker.max_subcompactions >= 2,
         "a subcompaction overlaps one merge with its I/O"
     );
+    let gc = settings.garbage_collector_options.as_ref().unwrap();
+    let compacted = gc.compacted_options.unwrap();
+    assert_eq!(compacted.interval, Some(Duration::from_secs(60)));
+    assert_eq!(compacted.min_age, Duration::from_secs(60));
+    assert!(!compacted.dry_run);
+    // Only compacted SSTs change. Manifests and compaction records keep SlateDB's age limits.
+    let default_gc = defaults.garbage_collector_options.unwrap();
+    assert_eq!(
+        format!("{:?}", gc.manifest_options),
+        format!("{:?}", default_gc.manifest_options)
+    );
+    assert_eq!(
+        format!("{:?}", gc.compactions_options),
+        format!("{:?}", default_gc.compactions_options)
+    );
+    // A restore writer reads rows, so its compactions keep their inputs for SlateDB's default.
+    let compactor = settings.compactor_options.as_ref().unwrap();
+    let default_compactor = defaults.compactor_options.as_ref().unwrap();
+    assert_eq!(
+        compactor.checkpoint_lifetime,
+        default_compactor.checkpoint_lifetime
+    );
+    // The leader's writer never reads, so its compactions keep their inputs for 2 minutes.
+    let leader = leader_writer_settings();
+    leader.validate().unwrap();
+    let lifetime = leader.compactor_options.unwrap().checkpoint_lifetime;
+    assert_eq!(lifetime, Duration::from_secs(120));
+    assert!(lifetime > compacted.min_age);
 }
 
 /// Return the stored `(index, term)` apply position, or `None` when the row is missing.
@@ -889,13 +911,20 @@ mod members {
                 state.members.members[&1].client_ur_ls,
                 ["http://leader:2380"]
             );
-            let outcome = state.apply_cluster(3, &learner(4), &admin()).await.unwrap();
+            let outcome = state
+                .apply_cluster(3, &learner(4), &admin(), None)
+                .await
+                .unwrap();
             outcome.result.unwrap();
             let publish = C::Publish {
                 id: 4,
                 client_urls: vec!["http://127.0.0.1:2383".into()],
+                name: None,
             };
-            state.apply_cluster(4, &publish, &admin()).await.unwrap();
+            state
+                .apply_cluster(4, &publish, &admin(), None)
+                .await
+                .unwrap();
             states.push(state);
         }
         let (first, second) = (&states[0], &states[1]);
@@ -920,6 +949,43 @@ mod members {
         }
     }
 
+    /// A member add applies the learner limit of its entry, not a setting of the applying
+    /// member. An entry without a limit allows one learner, as etcd's default.
+    #[tokio::test]
+    async fn a_learner_add_applies_the_limit_of_its_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = StateMachine::open_test(dir.path()).await.unwrap();
+        let seed = serde_json::to_string(&flags("leader")).unwrap();
+        state
+            .apply_seed_members(1, &seed_entry(1, &seed, None, 0))
+            .await
+            .unwrap();
+        let adds = [
+            (4, None, true),
+            (5, None, false),
+            (5, Some(3), true),
+            (6, Some(3), true),
+            (7, Some(3), false),
+        ];
+        for (index, (id, limit, accepted)) in (2..).zip(adds) {
+            let request = learner(id);
+            let outcome = state
+                .apply_cluster(index, &request, &admin(), limit)
+                .await
+                .unwrap();
+            match outcome.result {
+                Ok(_) => assert!(accepted, "learner add at {index} was accepted"),
+                Err(error) => {
+                    assert!(!accepted, "learner add at {index}: {error:?}");
+                    assert_eq!(error.code, tonic::Code::FailedPrecondition as i32);
+                }
+            }
+        }
+        let learners = state.members.members.values().filter(|m| m.is_learner);
+        assert_eq!(learners.count(), 3);
+        state.close().await.unwrap();
+    }
+
     /// A rejected cluster command writes no row: not the stored row, and not the bootstrap
     /// membership of a state without one.
     #[tokio::test]
@@ -927,7 +993,7 @@ mod members {
         let dir = tempfile::tempdir().unwrap();
         let mut state = StateMachine::open_test(dir.path()).await.unwrap();
         let outcome = state
-            .apply_cluster(1, &C::Remove(9), &admin())
+            .apply_cluster(1, &C::Remove(9), &admin(), None)
             .await
             .unwrap();
         assert!(outcome.result.is_err());
@@ -944,7 +1010,7 @@ mod members {
             (5, C::List(Default::default())),
         ] {
             let outcome = state
-                .apply_cluster(index, &request, &admin())
+                .apply_cluster(index, &request, &admin(), None)
                 .await
                 .unwrap();
             assert_eq!(outcome.result.is_err(), index != 5);
@@ -966,7 +1032,10 @@ mod members {
             .apply_seed_members(1, &seed_entry(1, &seed, None, 0))
             .await
             .unwrap();
-        state.apply_cluster(2, &learner(4), &admin()).await.unwrap();
+        state
+            .apply_cluster(2, &learner(4), &admin(), None)
+            .await
+            .unwrap();
         let digest = state.members_row.as_ref().unwrap().digest.clone();
         let stale = crate::cluster::digest(seed.as_bytes());
         // The leader read its row at index 1, before the change at index 2.

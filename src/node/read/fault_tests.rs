@@ -2,6 +2,7 @@
 //! stays in operation. See `storage_fault`.
 
 use super::*;
+use crate::node::shared::tests::channel;
 use crate::object::faults::{FaultStore, FAIL_SST_GET};
 use crate::proto::etcdserverpb::response_op::Response as Resp;
 use crate::proto::etcdserverpb::{
@@ -17,7 +18,7 @@ use tokio_stream::StreamExt;
 /// The tests that count corrupt reads run one at a time, so each sees only its own count.
 pub(crate) static COUNTED: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// A member on `faults` with no block, metadata, or row cache. Without a disk cache, each read of
+/// A member on `faults` with no block or metadata cache. Without a disk cache, each read of
 /// a flushed row then reads the store.
 fn config(dir: &std::path::Path, faults: &Arc<FaultStore>, disk_bytes: u64) -> ServerConfig {
     let mut config = ServerConfig::single_node(
@@ -27,7 +28,6 @@ fn config(dir: &std::path::Path, faults: &Arc<FaultStore>, disk_bytes: u64) -> S
     config.state_cache = crate::state::StateCache {
         block_bytes: 1,
         meta_bytes: 1,
-        row_bytes: 0,
         disk_bytes,
     };
     config
@@ -46,15 +46,27 @@ async fn flushed_with(
     faults: &Arc<FaultStore>,
     disk_bytes: u64,
 ) -> (Server, KvClient<Channel>) {
-    let server = Server::start(config(dir, faults, disk_bytes))
-        .await
-        .unwrap();
+    flushed_in(dir, faults, disk_bytes, None).await
+}
+
+/// `flushed_with`, with the disk cache in `cache_dir` when one is given.
+async fn flushed_in(
+    dir: &std::path::Path,
+    faults: &Arc<FaultStore>,
+    disk_bytes: u64,
+    cache_dir: Option<&std::path::Path>,
+) -> (Server, KvClient<Channel>) {
+    let config = |dir| ServerConfig {
+        state_disk_cache_dir: cache_dir.map(std::path::Path::to_path_buf),
+        ..config(dir, faults, disk_bytes)
+    };
+    let server = Server::start(config(dir)).await.unwrap();
     server.wait_ready(Duration::from_secs(15)).await.unwrap();
     let body = r#"{"operations":[{"op":"put","key":"d","value":"diagnostic"}]}"#;
     let (code, reply) = http(&server, "POST", "/kv", body).await;
     assert_eq!(code, 200, "{reply}");
-    let channel = connect(&server).await;
-    let mut kv = KvClient::new(channel.clone());
+    let client = channel(&server).await;
+    let mut kv = KvClient::new(client.clone());
     for key in 0..10 {
         kv.put(PutRequest {
             key: format!("k{key}").into_bytes(),
@@ -65,25 +77,15 @@ async fn flushed_with(
         .unwrap();
     }
     // Defragment flushes the memtable and compacts it into SSTs.
-    MaintenanceClient::new(channel)
+    MaintenanceClient::new(client)
         .defragment(DefragmentRequest {})
         .await
         .unwrap();
     server.shutdown().await.unwrap();
-    let server = Server::start(config(dir, faults, disk_bytes))
-        .await
-        .unwrap();
+    let server = Server::start(config(dir)).await.unwrap();
     server.wait_ready(Duration::from_secs(15)).await.unwrap();
-    let kv = KvClient::new(connect(&server).await);
+    let kv = KvClient::new(channel(&server).await);
     (server, kv)
-}
-
-async fn connect(server: &Server) -> Channel {
-    tonic::transport::Endpoint::from_shared(server.client_url())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap()
 }
 
 type Channel = tonic::transport::Channel;
@@ -168,6 +170,91 @@ async fn the_disk_cache_serves_reads_while_sst_gets_fail() {
     server.shutdown().await.unwrap();
 }
 
+/// A member on its own in-memory store, with its disk cache in `cache_dir` or its data directory.
+async fn start_cached(
+    dir: &std::path::Path,
+    cache_dir: Option<&std::path::Path>,
+    disk_bytes: u64,
+) -> Result<Server, anyhow::Error> {
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    Server::start(ServerConfig {
+        state_disk_cache_dir: cache_dir.map(std::path::Path::to_path_buf),
+        ..config(dir, &faults, disk_bytes)
+    })
+    .await
+}
+
+/// `--state-disk-cache-dir` moves the disk cache out of the data directory. The cache there
+/// survives a restart and serves the reads of a member whose SST GETs all fail from the start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_separate_disk_cache_directory_holds_the_cache() {
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let cache_dir = cache.path().join("member-1");
+    let (server, _) = flushed_in(dir.path(), &faults, 64 << 20, Some(&cache_dir)).await;
+    let cached = cache_dir.join(crate::state::shared::DISK_CACHE);
+    assert!(std::fs::read_dir(&cached).unwrap().next().is_some());
+    assert!(!dir.path().join(crate::state::shared::DISK_CACHE).exists());
+    server.shutdown().await.unwrap();
+
+    faults.set(FAIL_SST_GET);
+    let server = Server::start(ServerConfig {
+        state_disk_cache_dir: Some(cache_dir.clone()),
+        ..config(dir.path(), &faults, 64 << 20)
+    })
+    .await
+    .unwrap();
+    server.wait_ready(Duration::from_secs(15)).await.unwrap();
+    let mut kv = KvClient::new(channel(&server).await);
+    for request in [range("k1", "", false), range("k", "l", false)] {
+        let reply = kv.range(request.clone()).await.unwrap().into_inner();
+        assert!(!reply.kvs.is_empty(), "{request:?}");
+    }
+    faults.set(0);
+    server.shutdown().await.unwrap();
+}
+
+/// Two members never share a disk cache, whether each names it by flag or by its data
+/// directory, in either start order. A disabled cache takes no lock and creates no directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn members_do_not_share_a_disk_cache() {
+    let (a, b, c) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let busy = |result: Result<Server, anyhow::Error>| {
+        let error = result.err().expect("a second member on one cache started");
+        assert!(
+            error.to_string().contains("in use by another member"),
+            "{error:#}"
+        );
+    };
+    // A uses its data directory; B names that directory.
+    let first = start_cached(a.path(), None, 64 << 20).await.unwrap();
+    busy(start_cached(b.path(), Some(a.path()), 64 << 20).await);
+    // A member with a disabled cache starts on the same directory.
+    let disabled = start_cached(c.path(), Some(a.path()), 0).await.unwrap();
+    disabled.shutdown().await.unwrap();
+    first.shutdown().await.unwrap();
+
+    // Now B first, then a member whose data directory holds B's cache.
+    let (d, e) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let second = start_cached(d.path(), Some(e.path()), 64 << 20)
+        .await
+        .unwrap();
+    busy(start_cached(e.path(), None, 64 << 20).await);
+    second.shutdown().await.unwrap();
+
+    let unused = tempfile::tempdir().unwrap();
+    let missing = unused.path().join("missing");
+    let disabled = start_cached(unused.path().join("f").as_path(), Some(&missing), 0)
+        .await
+        .unwrap();
+    assert!(!missing.exists());
+    disabled.shutdown().await.unwrap();
+}
+
 /// `/debug/value` reads in the apply worker. A failed GET fails only the diagnostic request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_diagnostic_read_fails_only_its_request() {
@@ -211,7 +298,7 @@ async fn a_corrupt_row_fails_coalesced_reads_once() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = StateMachine::open_test(dir.path()).await.unwrap();
     state.write_raw(&[(b"etcd/current/bad", b"\xff\xff")]);
-    let view = state.read_view().unwrap();
+    let view = state.read_view();
     let mut executor = executor::Executor::new(true);
     let before = CORRUPT_READS.get();
     executor.submit(view.clone(), vec![linear(b"bad", 1), linear(b"bad", 2)]);
@@ -288,7 +375,7 @@ async fn a_bad_hash_record_fails_only_hash_kv(key: Vec<u8>, value: Vec<u8>) {
     let Query::Linear(request, ..) = linear(b"good", 1) else {
         unreachable!()
     };
-    let outcome = state.read_view().unwrap().read(&request, None).await;
+    let outcome = state.read_view().read(&request, None).await;
     let Some(Resp::ResponseRange(reply)) = outcome.unwrap().result.unwrap().response else {
         panic!("expected a Range reply");
     };
@@ -338,7 +425,7 @@ async fn a_failed_watch_page_runs_again_without_a_gap() {
             ..Default::default()
         })),
     };
-    let mut watch = WatchClient::new(connect(&server).await);
+    let mut watch = WatchClient::new(channel(&server).await);
     let mut stream = watch
         .watch(tokio_stream::iter([create]).chain(tokio_stream::pending()))
         .await
@@ -371,7 +458,7 @@ async fn watch_stream(
     requests: tokio::sync::mpsc::Receiver<crate::proto::etcdserverpb::WatchRequest>,
 ) -> tonic::Streaming<crate::proto::etcdserverpb::WatchResponse> {
     use crate::proto::etcdserverpb::watch_client::WatchClient;
-    WatchClient::new(connect(server).await)
+    WatchClient::new(channel(server).await)
         .watch(tokio_stream::wrappers::ReceiverStream::new(requests))
         .await
         .unwrap()
@@ -717,18 +804,19 @@ async fn too_many_waiting_creates_end_the_stream() {
     assert!(reply(&mut stream).await.created);
     failed_read(&faults).await;
     requests.send(progress_request()).await.unwrap();
-    for id in 100..164 {
+    let last = 100 + crate::grpc::MAX_WAITING_CREATES as i64 - 1;
+    for id in 100..=last {
         requests.send(late_create(id, 0)).await.unwrap();
     }
-    let cancel = RequestUnion::CancelRequest(WatchCancelRequest { watch_id: 163 });
+    let cancel = RequestUnion::CancelRequest(WatchCancelRequest { watch_id: last });
     requests.send(watch_request(cancel)).await.unwrap();
     let canceled = reply(&mut stream).await;
     assert!(
-        canceled.canceled && canceled.watch_id == 163,
+        canceled.canceled && canceled.watch_id == last,
         "{canceled:?}"
     );
-    requests.send(late_create(163, 0)).await.unwrap();
-    requests.send(late_create(164, 0)).await.unwrap();
+    requests.send(late_create(last, 0)).await.unwrap();
+    requests.send(late_create(last + 1, 0)).await.unwrap();
     let ended = tokio::time::timeout(Duration::from_secs(2), stream.message())
         .await
         .expect("the stream did not end");

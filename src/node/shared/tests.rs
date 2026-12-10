@@ -20,6 +20,28 @@ use crate::state::overlay::Overlay;
 use slatedb::object_store::memory::InMemory;
 use slatedb::object_store::ObjectStore;
 
+/// A single shared-mode member on `faults` that publishes a view every 100 ms.
+pub(in crate::node) fn shared_config(
+    dir: &std::path::Path,
+    faults: &Arc<crate::object::faults::FaultStore>,
+) -> crate::server::ServerConfig {
+    let mut config = crate::server::ServerConfig::single_node(
+        dir,
+        crate::object::Config::Test(faults.clone(), "root".into()),
+    );
+    config.view_max_age = Duration::from_millis(100);
+    config
+}
+
+/// A client channel to `server`.
+pub(in crate::node) async fn channel(server: &crate::server::Server) -> tonic::transport::Channel {
+    tonic::transport::Endpoint::from_shared(server.client_url())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap()
+}
+
 fn batch(seq: u64, rows: &[(&str, &str)]) -> Arc<crate::WriteBatch> {
     let mut batch = crate::WriteBatch::new();
     for (key, value) in rows {
@@ -60,7 +82,7 @@ async fn the_materializer_writes_whole_batches_with_their_sequences() {
     replay.push(4, batch(4, &[("b", "2"), ("c", "3"), ("d", "4")]));
     let progress = Arc::new(Progress::new(db.manifest().last_l0_seq()));
     let task = tokio::spawn(materialize(
-        db.clone(),
+        crate::state::shared::WriterDb::shared(db.clone()),
         replay.queue(),
         progress.clone(),
         clock::Gate::unchecked(),
@@ -326,12 +348,20 @@ async fn a_restart_refuses_a_base_with_another_term_at_the_record() {
 
 /// One key changes 16 times. A Watch with prev_kv catches up from the base with a short pin
 /// and slow object reads. It receives every revision once, each with its previous value.
+///
+/// Each value fills a 4 KiB block, so every history read gets its block from the store, and each
+/// store read takes 40 ms. One response then takes about 80 ms and fits the 600 ms pin with room
+/// for a busy host, while the page of 16 does not: the first page stops at its pin, and the
+/// catch-up resumes on a fresh view. The values stay below the batch byte limit, so only the pin
+/// stops a page.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_prev_kv_catch_up_makes_progress() {
+    // A key that no other test watches, for `PARTIAL_PAGE_STOPS`.
+    const KEY: &[u8] = b"slow-prev-kv-catch-up";
     use crate::object::faults::{FaultStore, DELAY_SST_GET};
     use crate::proto::etcdserverpb::{
-        kv_client::KvClient, watch_client::WatchClient, watch_request, PutRequest,
-        WatchCreateRequest, WatchRequest,
+        kv_client::KvClient, maintenance_client::MaintenanceClient, watch_client::WatchClient,
+        watch_request, DefragmentRequest, PutRequest, WatchCreateRequest, WatchRequest,
     };
     let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
     let dir = tempfile::tempdir().unwrap();
@@ -340,12 +370,11 @@ async fn a_slow_prev_kv_catch_up_makes_progress() {
         crate::object::Config::Test(faults.clone(), "root".into()),
     );
     config.view_max_age = Duration::from_millis(100);
-    config.view_pin_max = Duration::from_millis(24);
+    config.view_pin_max = Duration::from_millis(600);
     // A tiny cache, so history reads go to the store.
     config.state_cache = crate::state::StateCache {
         block_bytes: 1,
         meta_bytes: 1,
-        row_bytes: 0,
         disk_bytes: 0,
     };
     let server = crate::server::Server::start(config).await.unwrap();
@@ -356,12 +385,17 @@ async fn a_slow_prev_kv_catch_up_makes_progress() {
         .await
         .unwrap();
     let mut kv = KvClient::new(channel.clone());
+    let value = |n: usize| {
+        let mut value = format!("v{n}-").into_bytes();
+        value.resize(4 << 10, b'x');
+        value
+    };
     let mut revisions = vec![];
     for n in 0..16 {
         let reply = kv
             .put(PutRequest {
-                key: b"key".to_vec(),
-                value: format!("v{n}").into_bytes(),
+                key: KEY.to_vec(),
+                value: value(n),
                 ..Default::default()
             })
             .await
@@ -370,19 +404,52 @@ async fn a_slow_prev_kv_catch_up_makes_progress() {
     }
     // The base covers every write when the overlay holds no batch. The applied index can be
     // higher: a later `ViewCheckpoint` entry changes no state, so no base reaches it.
+    let mut base = String::new();
     eventually("a base that covers the writes", async || {
         let status = status(&server).await;
-        status["shared_state"]["overlay_bytes"].as_u64() == Some(0)
+        base = status["shared_state"]["base_checkpoint"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        // An early Put reply can come before its apply, so the last revision must be applied
+        // before an empty overlay means that the base holds every write.
+        status["revision"].as_i64() >= revisions.last().copied()
+            && status["shared_state"]["overlay_bytes"].as_u64() == Some(0)
             && status["shared_state"]["base_applied_index"].as_u64() > Some(0)
     })
     .await;
-    faults.set_delay(Duration::from_millis(4));
+    // Defragment compacts the writes into one sorted run, so a history read costs the same
+    // few store reads in every run. Many small L0 tables would cost one index, filter, and
+    // block read each, and one response could then outlive the pin. A busy host can see a
+    // retryable refusal, as a client would; the whole setup is bounded.
+    let mut maintenance = MaintenanceClient::new(channel.clone());
+    let mut refusal = None;
+    let defragmented = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            match maintenance.defragment(DefragmentRequest {}).await {
+                Ok(_) => break,
+                Err(status) if status.code() == tonic::Code::Unavailable => {
+                    refusal = Some(status);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(status) => panic!("defragment failed: {status}"),
+            }
+        }
+    })
+    .await;
+    assert!(defragmented.is_ok(), "no defragment: {refusal:?}");
+    // No write follows, so the next base is the compacted checkpoint.
+    eventually("the compacted base", async || {
+        status(&server).await["shared_state"]["base_checkpoint"].as_str() != Some(&base)
+    })
+    .await;
+    faults.set_delay(Duration::from_millis(40));
     faults.set(DELAY_SST_GET);
     let (send, receive) = mpsc::channel(1);
     send.send(WatchRequest {
         request_union: Some(watch_request::RequestUnion::CreateRequest(
             WatchCreateRequest {
-                key: b"key".to_vec(),
+                key: KEY.to_vec(),
                 start_revision: revisions[0],
                 prev_kv: true,
                 ..Default::default()
@@ -397,14 +464,25 @@ async fn a_slow_prev_kv_catch_up_makes_progress() {
         .unwrap()
         .into_inner();
     let mut events = vec![];
+    // Stops in a row back off up to 5 s, so the bound covers the catch-up, not each message.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while events.len() < revisions.len() {
-        let message = tokio::time::timeout(Duration::from_secs(20), stream.message())
+        let message = tokio::time::timeout_at(deadline, stream.message())
             .await
-            .unwrap()
+            .unwrap_or_else(|_| panic!("the catch-up stopped at {} events", events.len()))
             .unwrap()
             .unwrap();
         events.extend(message.events);
     }
+    // All 16 revisions fit one page by count and by bytes, so only the pin stops a page.
+    assert!(
+        crate::grpc::PARTIAL_PAGE_STOPS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|key| key == KEY),
+        "no page stopped at its pin after preparing some responses"
+    );
     let seen: Vec<_> = events
         .iter()
         .map(|event| event.kv.as_ref().unwrap().mod_revision)
@@ -412,31 +490,11 @@ async fn a_slow_prev_kv_catch_up_makes_progress() {
     assert_eq!(seen, revisions);
     for (n, event) in events.iter().enumerate().skip(1) {
         let previous = event.prev_kv.as_ref().expect("prev_kv");
-        assert_eq!(previous.value, format!("v{}", n - 1).into_bytes());
+        assert_eq!(previous.value, value(n - 1));
     }
     faults.set(0);
     drop(send);
     server.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn a_new_writer_waits_for_its_clock_and_refuses_a_large_skew() {
-    use std::sync::atomic::Ordering;
-    let clock = Clock::system(Duration::from_secs(5), None);
-    // The manifest clock is 300 ms ahead. The writer waits until the local clock passes it.
-    let started = Instant::now();
-    assert!(clock.pass((clock.now_ms)() + 300).await);
-    assert!(started.elapsed() >= Duration::from_millis(250));
-    assert!(!clock.alarm.load(Ordering::Relaxed));
-    // A clock 10 s behind does not start the writer, and it raises the alarm.
-    let started = Instant::now();
-    assert!(!clock.pass((clock.now_ms)() + 10_000).await);
-    assert!(started.elapsed() < Duration::from_secs(1));
-    assert!(clock.alarm.load(Ordering::Relaxed));
-    assert!(clock.skew.load(Ordering::Relaxed) >= 9_000);
-    // A later check within the limit clears the alarm.
-    assert!(clock.pass((clock.now_ms)() - 1).await);
-    assert!(!clock.alarm.load(Ordering::Relaxed));
 }
 
 /// The open of an older term finishes after the current leader's open and fences it. The
@@ -459,7 +517,7 @@ async fn a_fenced_leader_opens_its_writer_again() {
     state.seed_for_test(1).await.unwrap();
     let handles = state.shared_handles();
     let (events, mut announced) = mpsc::channel(64);
-    let clock = Clock::system(Duration::from_secs(5), None);
+    let clock = Clock::system(None);
     let mut writer = new_writer(&handles, Duration::from_millis(50), clock);
     writer.sync(true, 2, &events);
     writer.progress().wait_written(1).await.unwrap();
@@ -593,7 +651,7 @@ pub(super) async fn stranded_checkpoint_on(
 pub(super) const STRANDED_AGE: Duration = Duration::from_millis(50);
 
 fn clock() -> Clock {
-    Clock::system(Duration::from_secs(5), None)
+    Clock::system(None)
 }
 
 /// The next writer has no writes. It announces the stranded checkpoint, and Raft drops the
@@ -675,7 +733,6 @@ async fn a_failed_base_open_is_retried_on_an_idle_member() {
     let cache = crate::state::StateCache {
         block_bytes: 1,
         meta_bytes: 1,
-        row_bytes: 0,
         disk_bytes: 0,
     };
     let mut state = StateMachine::open_shared(faults.clone(), "root", "test", cache, &options)
@@ -736,7 +793,6 @@ async fn the_base_advances_under_a_stream_of_announcements() {
     let cache = crate::state::StateCache {
         block_bytes: 1,
         meta_bytes: 1,
-        row_bytes: 0,
         disk_bytes: 0,
     };
     let mut state = StateMachine::open_shared(faults.clone(), "root", "test", cache, &options)
@@ -835,6 +891,44 @@ async fn a_manual_checkpoint_requests_its_publication_after_apply() {
     );
     assert!(!writer.request_checkpoint(index, index));
     state.close().await.unwrap();
+}
+
+/// A manual checkpoint at an entry without a batch, such as an announcement, requests the
+/// publication through the batch before it. A later batch keeps the coverage of that
+/// publication at its row, below the index. The writer then requests again through the index,
+/// so the publication does not wait for the flush age. See #221.
+#[tokio::test]
+async fn a_manual_checkpoint_requests_again_after_a_later_batch() {
+    let (mut state, handles, _events, _announcements, _) = stranded_checkpoint().await;
+    let mut writer = new_writer(&handles, Duration::from_secs(60), clock());
+    let put = |key: &[u8]| crate::proto::etcdserverpb::RequestOp {
+        request: Some(crate::proto::etcdserverpb::request_op::Request::RequestPut(
+            crate::proto::etcdserverpb::PutRequest {
+                key: key.to_vec(),
+                value: b"value".to_vec(),
+                ..Default::default()
+            },
+        )),
+    };
+    let batch = state.applied + 1;
+    state.apply_etcd(batch, &put(b"first")).await.unwrap();
+    let index = batch + 1;
+    state.apply(index, None).await.unwrap();
+    assert!(writer.request_checkpoint(index, index));
+    assert_eq!(writer_through(&writer), Some(batch));
+    assert!(!writer.request_checkpoint(index, index));
+    // The publisher takes the request.
+    writer.progress().inner.lock().unwrap().publish_through = None;
+    state.apply_etcd(index + 1, &put(b"later")).await.unwrap();
+    assert!(writer.request_checkpoint(index, index + 1));
+    assert_eq!(writer_through(&writer), Some(index));
+    assert!(!writer.request_checkpoint(index, index + 1));
+    state.close().await.unwrap();
+}
+
+/// The batch through which a publication is due.
+fn writer_through(writer: &Writer) -> Option<u64> {
+    writer.progress().inner.lock().unwrap().publish_through
 }
 
 /// Apply announcement `id` at the next index and switch to its base.
@@ -977,9 +1071,9 @@ async fn a_restore_after_an_ordinary_bootstrap_fails() {
 
 /// A restore stops after its completion batch, or after its checkpoint, before its marker. An
 /// ordinary server start never serves the empty base while the restore claim is pending. After
-/// the completion batch it fails once the lease is stale. After the checkpoint it completes the
-/// marker with the snapshot digest and starts. A retry of the same snapshot then succeeds, and
-/// an ordinary start follows the restore.
+/// the completion batch it waits for the marker. After the checkpoint it completes the marker
+/// with the snapshot digest and starts. A retry of the same snapshot then succeeds, and an
+/// ordinary start follows the restore.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_ordinary_start_resolves_a_stopped_restore() {
     use crate::state::shared::{Hooks, Stop};
@@ -1011,15 +1105,12 @@ async fn an_ordinary_start_resolves_a_stopped_restore() {
             dir.path(),
             crate::object::Config::Test(store.clone(), "root".into()),
         );
-        let started = tokio::time::timeout(
-            Duration::from_secs(30),
-            crate::server::Server::start(config.clone()),
-        )
-        .await
-        .unwrap();
+        let limit = Duration::from_secs(if checkpointed { 30 } else { 3 });
+        let started =
+            tokio::time::timeout(limit, crate::server::Server::start(config.clone())).await;
         let digest = restore.digest().to_owned();
         if checkpointed {
-            let server = started.unwrap();
+            let server = started.unwrap().unwrap();
             server.wait_ready(Duration::from_secs(15)).await.unwrap();
             server.shutdown().await.unwrap();
             assert_eq!(
@@ -1027,8 +1118,7 @@ async fn an_ordinary_start_resolves_a_stopped_restore() {
                 Some(digest.clone())
             );
         } else {
-            let error = started.err().unwrap();
-            assert!(format!("{error:#}").contains("pending"), "{error:#}");
+            assert!(started.is_err(), "the start did not wait for the restore");
             assert!(!source.bootstrapped().await.unwrap());
         }
         // The same snapshot restores with success at either boundary.
@@ -1240,9 +1330,14 @@ async fn check_delayed_checkpoint(compact_before_defragment: bool) {
     if compact_before_defragment {
         // Rewrite the SSTs without advancing the applied announcement. The delayed
         // checkpoint now shares no input SSTs with the upcoming Defragment.
-        crate::state::maintenance::compact_all(&handles.admin, &|| Ok(()))
-            .await
-            .unwrap();
+        crate::state::maintenance::compact_all(
+            &handles.admin,
+            &|| Ok(()),
+            &Default::default(),
+            crate::state::maintenance::COMPACT_WAIT,
+        )
+        .await
+        .unwrap();
     }
     let reached = Arc::new(tokio::sync::Notify::new());
     let resume = Arc::new(tokio::sync::Notify::new());
@@ -1322,6 +1417,28 @@ async fn a_step_down_during_defragment_storage_work_is_retryable() {
     }
 }
 
+/// A read replica that becomes a voter stops before it campaigns, also when a leadership transfer
+/// comes before its next tick.
+#[tokio::test]
+async fn a_replica_made_a_voter_refuses_a_leadership_transfer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = super::super::tests::leader_node(dir.path()).await;
+    let term = node.raw.raft.term;
+    node.raw.raft.become_follower(term, 2);
+    node.options.replica = true;
+    let message = raft::eraftpb::Message {
+        msg_type: raft::eraftpb::MessageType::MsgTimeoutNow as i32,
+        from: 2,
+        to: 1,
+        term,
+        ..Default::default()
+    };
+    let (tx, _reply) = tokio::sync::oneshot::channel();
+    let stopped = node.handle(Event::Step(message, tx), &mut vec![]).await;
+    assert!(stopped.is_err());
+    assert_eq!(node.raw.raft.state, raft::StateRole::Follower);
+}
+
 /// An adopt across membership changes leaves Raft with the checkpoint's ConfState, also
 /// after an election.
 #[tokio::test]
@@ -1375,7 +1492,7 @@ async fn an_old_term_task_end_is_not_a_failure() {
     .unwrap();
     let handles = state.shared_handles();
     let (events, _announced) = mpsc::channel(64);
-    let clock = Clock::system(Duration::from_secs(5), None);
+    let clock = Clock::system(None);
     let mut leader = new_writer(&handles, Duration::from_millis(50), clock);
     leader.sync(true, 2, &events);
     leader.sync(false, 2, &events);

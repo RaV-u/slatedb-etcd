@@ -28,7 +28,6 @@ impl StateMachine {
             Arc::from([Arc::default()]),
             u64::MAX,
         ));
-        let rows = Arc::new(rows::RowCache::new(self.location.cache.row_bytes));
         let admin = self.admin.clone();
         let location = self.location.clone();
         // The candidate loads with a `Shared` of its own. Only a valid candidate takes the
@@ -41,7 +40,7 @@ impl StateMachine {
             shared.pin_max,
             shared.holders.clone(),
         );
-        let mut next = Self::load(admin, location, rows, reads, own)
+        let mut next = Self::load(admin, location, reads, own)
             .await
             .map_err(candidate_fault)?;
         if next.applied_term != 0 && term != 0 {
@@ -105,7 +104,7 @@ impl StateMachine {
         // The search reads manifests and opens a checkpoint. It changes nothing, so a storage
         // error keeps its class, and apply can run the rebase again.
         let mark = crate::storage_fault::read_cause;
-        let newest = newest_base_through(&self.admin, &shared.source, limit)
+        let newest = newest_base_between(&self.admin, &shared.source, 0, limit, None)
             .await
             .map_err(mark)?;
         let base = match (newest, current) {

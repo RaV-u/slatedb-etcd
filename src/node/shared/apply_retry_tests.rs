@@ -8,11 +8,10 @@ use slatedb::object_store::memory::InMemory;
 use slatedb::object_store::ObjectStore;
 use std::sync::Arc;
 
-/// No block, metadata, or row cache, so each read of a flushed row reads the store.
+/// No block or metadata cache, so each read of a flushed row reads the store.
 const COLD: crate::state::StateCache = crate::state::StateCache {
     block_bytes: 1,
     meta_bytes: 1,
-    row_bytes: 0,
     disk_bytes: 0,
 };
 
@@ -337,10 +336,16 @@ async fn a_membership_change_reads_its_row_once() {
     let admin = crate::auth::Credentials::default();
     let dir = tempfile::tempdir().unwrap();
     let mut state = StateMachine::open_test(dir.path()).await.unwrap();
-    state.apply_cluster(1, &voter(7), &admin).await.unwrap();
+    state
+        .apply_cluster(1, &voter(7), &admin, None)
+        .await
+        .unwrap();
     let reads = || crate::state::quota::SIZE_READS.with(std::cell::Cell::get);
     let before = reads();
-    let outcome = state.apply_cluster(2, &voter(8), &admin).await.unwrap();
+    let outcome = state
+        .apply_cluster(2, &voter(8), &admin, None)
+        .await
+        .unwrap();
     outcome.result.unwrap();
     assert_eq!(reads(), before, "the size count read the members row again");
     assert!(state.members.members.contains_key(&8));
@@ -520,6 +525,7 @@ async fn a_corrupt_members_row_holds_apply() {
         id: "6".into(),
         request: crate::cluster::Command::Remove(9),
         credentials: Default::default(),
+        max_learners: None,
     };
     worker.submit(entries(vec![entry(6, change)])).unwrap();
     let preempt = preempt_when_held(&worker, 6, 6);
@@ -867,4 +873,49 @@ async fn a_newer_snapshot_releases_the_base_of_an_install() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_releases_the_base_of_an_install() {
     install_keeps_its_base(InstallEnd::Stopped).await;
+}
+
+fn view_entry(index: u64, checkpoint: uuid::Uuid, covers: u64) -> Entry {
+    Entry {
+        index,
+        term: 1,
+        data: RaftCommand::ViewCheckpoint {
+            id: index.to_string(),
+            checkpoint: checkpoint.to_string(),
+            covers,
+        }
+        .encode()
+        .unwrap(),
+        ..Default::default()
+    }
+}
+
+/// A manual worker settles checkpoint opens before each job. An announcement of a missing
+/// checkpoint must not hold the next job, which announces one that opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_open_does_not_hold_the_next_manual_job() {
+    use crate::state::shared::tests::{checkpoint, writer};
+    let state = cold(Arc::new(InMemory::new())).await;
+    let db = writer(&state).await;
+    let valid = checkpoint(&state, &db, &mut 0).await.checkpoint.unwrap();
+    db.close().await.unwrap();
+    let (events, _) = mpsc::channel(8);
+    let mut worker = Worker::start(state, events, true, None);
+    for (index, id) in [(5, uuid::Uuid::new_v4()), (6, valid), (7, valid)] {
+        worker
+            .submit(Work {
+                job: Job::Entries(vec![view_entry(index, id, 4)]),
+                header: HEADER,
+                delay: Duration::ZERO,
+            })
+            .unwrap();
+        let completion = tokio::time::timeout(Duration::from_secs(20), worker.step())
+            .await
+            .expect("the job waited for a failed open")
+            .unwrap()
+            .unwrap();
+        assert_eq!(completion.applied, index);
+    }
+    assert_eq!(worker.state().base_checkpoint(), Some(valid));
+    worker.shutdown().await.unwrap();
 }

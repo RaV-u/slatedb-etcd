@@ -110,9 +110,10 @@ struct Leading {
 /// reader sees a `Db` without its admin.
 #[derive(Clone)]
 pub(super) struct Open {
-    pub(super) db: Arc<slatedb::Db>,
+    pub(super) db: Arc<crate::state::shared::WriterDb>,
     pub(super) admin: Arc<slatedb::admin::Admin>,
     pub(super) gate: Arc<clock::Gate>,
+    pub(super) last_rewrite: Arc<crate::state::maintenance::LastRewrite>,
 }
 
 type OpenWriter = Arc<Mutex<Option<Open>>>;
@@ -154,11 +155,8 @@ async fn attempt<T>(
 ///
 /// 1. The open increments the writer epoch, which fences an older writer.
 /// 2. After the open, the member must still lead the same term. Otherwise it closes the writer.
-/// 3. The local clock must pass the manifest's `last_l0_clock_tick` and the time of its newest
-///    L0 SST ID. Over the skew limit the writer does not start, and the task tries again after
-///    a backoff. Before the open, a leader of several voters waits for the clock samples of a
-///    majority. Each batch then gets a tick at or below the bound of `clock::Gate`. A leader
-///    clock ahead of a majority fails the materializer with a clock fault.
+/// 3. The writer clock starts at the stored floor: the manifest's `last_l0_clock_tick`, the
+///    time of its newest L0 SST ID, and the newest compaction job. See `clock::Gate`.
 /// 4. The materializer and the publisher start. After an error while this member still leads,
 ///    `fault::recover` decides. A fence opens the writer again at once. A storage or data error
 ///    abandons the writer, and the task opens it again after a backoff. The overlay keeps every
@@ -194,8 +192,7 @@ async fn lead(publisher: Publisher, leading: Leading) -> Result<()> {
                 _ = stop_requested(&mut stopped) => return Ok(()),
             }
         }
-        // A leader of several voters waits for the clock samples of a majority before its
-        // open. The wait is no writer fault, so no step timer runs. See `Clock::gate`.
+        // A member that stopped leading waits here until the node stops this task.
         let gate = match attempt(clock.gate(), &mut stopped, &mut health).await {
             Attempt::Done(gate) => gate,
             Attempt::Stopped => return Ok(()),
@@ -229,17 +226,10 @@ async fn lead(publisher: Publisher, leading: Leading) -> Result<()> {
                 continue;
             }
         }
-        let opening = open_writer(&publisher, &clock, &gate);
+        let opening = open_writer(&publisher, &gate);
         let opened = attempt(opening, &mut stopped, &mut health);
         let (db, stored) = match opened.await {
-            Attempt::Done(Ok(None)) => {
-                delay = health.failed(
-                    fault::Fault::Clock,
-                    "the local clock is behind the stored writer clock",
-                );
-                continue;
-            }
-            Attempt::Done(Ok(Some((db, stored)))) => {
+            Attempt::Done(Ok((db, stored))) => {
                 // The open wrote the manifest. The next step has its own timer.
                 health.progressed();
                 fenced = false;
@@ -260,7 +250,7 @@ async fn lead(publisher: Publisher, leading: Leading) -> Result<()> {
                 continue;
             }
         };
-        let close = |db: Arc<slatedb::Db>| async move {
+        let close = |db: Arc<crate::state::shared::WriterDb>| async move {
             // A writer that a newer writer fenced cannot close cleanly. GC closes with it.
             if let Err(error) = db
                 .close_with_options(slatedb::config::CloseOptions { flush_type: None })
@@ -274,29 +264,9 @@ async fn lead(publisher: Publisher, leading: Leading) -> Result<()> {
             close(db).await;
             return Ok(());
         }
-        // The floor also holds the time of the newest L0 SST ID. See `clock::floor`.
+        // The opened manifest can hold a later floor. See `clock::floor`.
         let tick = clock::floor(&db.manifest()).max(stored);
-        let passed = match attempt(clock.pass(tick), &mut stopped, &mut health).await {
-            Attempt::Done(passed) => passed,
-            Attempt::Stopped => {
-                close(db).await;
-                return Ok(());
-            }
-            Attempt::Restarted => {
-                health.abandon(db);
-                delay = health.restarted();
-                continue;
-            }
-        };
-        if !passed {
-            // The fault counts at once. The close of this writer can wait on its I/O.
-            delay = health.failed(
-                fault::Fault::Clock,
-                "the local clock is behind the shared writer clock",
-            );
-            health.abandon(db);
-            continue;
-        }
+        clock.note_stored(tick);
         gate.floor(tick);
         health.opened();
         #[cfg(test)]
@@ -355,23 +325,16 @@ async fn lead(publisher: Publisher, leading: Leading) -> Result<()> {
     }
 }
 
-/// Open the writer `Db` on `gate`. Return the `Db` and the stored floor, or `None` when the
-/// local clock is behind that floor.
+/// Open the writer `Db` on `gate`. Return the `Db` and the stored floor.
 async fn open_writer(
     publisher: &Publisher,
-    clock: &Clock,
     gate: &Arc<clock::Gate>,
-) -> Result<Option<(slatedb::Db, i64)>> {
+) -> Result<(crate::state::shared::WriterDb, i64)> {
     // The gate starts at the floor of the stored state, so the compactor and the flushes of
-    // the new `Db` take no ID time below it. See `clock::stored_floor`. The behind check of
-    // that floor comes first, so a floor far ahead never reaches the gate or SlateDB.
-    let stored = clock::stored_floor(&publisher.admin).await?;
-    if !clock.pass(stored).await {
-        return Ok(None);
-    }
-    gate.floor(stored);
+    // the new `Db` take no ID time below it. See `clock::stored_floor`.
+    let stored = clock::raise_to_stored(&publisher.admin, gate).await?;
     let db = publisher.source.open_writer_on(gate.clone()).await?;
-    Ok(Some((db, stored)))
+    Ok((db, stored))
 }
 
 /// Start the writer of `term` on `db`: reset the progress and fill the `Open` slot. Return the
@@ -381,7 +344,7 @@ fn start(
     leadership: &tokio::sync::watch::Receiver<(bool, u64)>,
     term: u64,
     open: &OpenWriter,
-    db: &Arc<slatedb::Db>,
+    db: &Arc<crate::state::shared::WriterDb>,
     gate: &Arc<clock::Gate>,
 ) -> Option<u64> {
     let admin =
@@ -403,6 +366,7 @@ fn start(
             db: db.clone(),
             admin: Arc::new(admin),
             gate: gate.clone(),
+            last_rewrite: Default::default(),
         });
         owner
     })
@@ -438,7 +402,7 @@ async fn bootstrap_wait(source: &Source) -> Result<Option<String>> {
 /// state in the base, so the task skips it and waits for a later batch. The physical sequence,
 /// which publications use as the checkpoint row, stays where the writes left it.
 pub(super) async fn materialize(
-    db: Arc<slatedb::Db>,
+    db: Arc<crate::state::shared::WriterDb>,
     queue: Arc<Queue>,
     progress: Arc<Progress>,
     gate: Arc<clock::Gate>,
@@ -457,7 +421,7 @@ pub(super) async fn materialize(
 /// Write at most `limit` overlay batches after `next`, in order. Move `next` to each written
 /// batch.
 async fn write_batches(
-    db: &slatedb::Db,
+    db: &crate::state::shared::WriterDb,
     queue: &Queue,
     gate: &clock::Gate,
     progress: &Progress,
@@ -471,13 +435,10 @@ async fn write_batches(
         return Ok(());
     }
     for (seq, batch) in batches {
-        // The tick of the batch is fixed before SlateDB gets it. See `clock::Gate`.
-        let admitted = gate.admit().await;
-        #[cfg(test)]
-        gate.held().await;
+        // A writer of an ended term writes no batch. See `clock::Gate`.
+        gate.admit().await;
         db.write_with_options(batch.to_storage(), &WriteOptions { seqnum: seq })
             .await?;
-        admitted.done();
         *next = seq;
         progress.wrote(owner, seq);
     }
@@ -650,7 +611,7 @@ impl Publication {
         admin: &slatedb::admin::Admin,
         source: &Source,
         progress: &Progress,
-        db: &slatedb::Db,
+        db: &crate::state::shared::WriterDb,
     ) -> Result<Self> {
         let led = Instant::now();
         let epoch = db.manifest().writer_epoch();
@@ -674,12 +635,18 @@ impl Publication {
     }
 
     /// Create the checkpoint of `last`, check its membership, and write the bootstrap marker.
+    ///
+    /// The reads of the new checkpoint retry a storage error. A base reader retries each store
+    /// call only three times, and a writer that failed here would have to write its overlay
+    /// again although its checkpoint exists. The watchdog bounds the retries: a store that
+    /// stays down for `fault::STALL` ends the writer.
+    ///
     /// Return the checkpoint with its row `F` and its open base, or `None` when it has no
     /// membership. The caller keeps the base live until the node handles the announcement, so
     /// the leader can offer it to its own base switch. See `Writer::offer_own`.
     async fn checkpoint(
         &mut self,
-        db: &slatedb::Db,
+        db: &crate::state::shared::WriterDb,
         admin: &slatedb::admin::Admin,
         source: &Source,
         health: &fault::TaskHealth,
@@ -695,9 +662,14 @@ impl Publication {
         health.progressed();
         self.published = last;
         // A pending L0 commit can land first, so `F` comes from the checkpoint itself.
-        let base = source.open_base(checkpoint.id).await?;
+        let base = while_unavailable(|| source.open_base(checkpoint.id)).await?;
         health.progressed();
-        if base.get(crate::cluster::KEY).await?.is_none() {
+        let members = while_unavailable(|| async {
+            #[cfg(test)]
+            crate::state::shared::injected_outage(&source.unavailable_member_reads)?;
+            Ok(base.get(crate::cluster::KEY).await?)
+        });
+        if members.await?.is_none() {
             tracing::error!(checkpoint = %checkpoint.id, "a view checkpoint has no membership");
             admin.delete_checkpoint(checkpoint.id).await?;
             return Ok(None);
@@ -721,8 +693,29 @@ impl Publication {
         source: &Source,
         reported: &HashSet<uuid::Uuid>,
     ) -> Result<()> {
-        crate::state::shared::retain(admin, source, reported, KEEP_CHECKPOINTS, Some(self.epoch))
-            .await
+        crate::state::shared::retain(admin, source, reported, KEEP_CHECKPOINTS, self.epoch).await
+    }
+}
+
+/// Run `call` again while it fails with a storage error, after 100 ms and then up to 1 s.
+async fn while_unavailable<T, F, Fut>(mut call: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut wait = Duration::from_millis(100);
+    loop {
+        match call().await {
+            Err(error) if fault::classify(&error) == fault::Fault::Unavailable => {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    "a read of the new checkpoint failed; retry"
+                );
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(1));
+            }
+            result => return result,
+        }
     }
 }
 
@@ -735,7 +728,7 @@ impl Publication {
 /// only skips that retention.
 async fn publish(
     publisher: Publisher,
-    db: Arc<slatedb::Db>,
+    db: Arc<crate::state::shared::WriterDb>,
     events: mpsc::Sender<Event>,
 ) -> Result<()> {
     let Publisher {
@@ -1035,8 +1028,7 @@ impl Node {
     pub(super) fn sync_writer(&mut self) {
         let leader = self.raw.raft.state == StateRole::Leader;
         let term = self.raw.raft.term;
-        // A new leader probes the voters at once. Its first write waits for their samples.
-        self.tick_clock(true);
+        self.tick_clock();
         self.writer.lead_proofs(leader.then_some(term));
         self.writer.sync(leader, term, &self.events);
     }
@@ -1143,7 +1135,6 @@ impl Node {
         coverage: Option<u64>,
         health: Option<fault::WriterReport>,
     ) {
-        self.raw.store().note_coverage(member, coverage);
         self.writer
             .note_view_ack(member, checkpoints, publish, coverage, health);
     }
@@ -1152,8 +1143,7 @@ impl Node {
     /// leader's demand for a base.
     pub(super) fn tick_shared(&mut self) -> Result<()> {
         self.certify_base()?;
-        let probe = self.writer.probe_due();
-        self.tick_clock(probe);
+        self.tick_clock();
         self.tick_writer_health();
         let (base, _, bytes) = self.state.view;
         let leader = self.raw.raft.state == StateRole::Leader;
@@ -1200,15 +1190,23 @@ impl Node {
         let health = self.writer.health_report(term, self.apply_held_at);
         let body = json!({"member": self.options.id, "checkpoints": pinned, "publish": publish,
             "coverage": crate::peer::process_id(), "writer": health});
-        let client = self.options.transport.http.clone();
+        // The task picks the HTTP client: that can read TLS files, which must not delay Raft.
+        // One deadline covers the file check and the request. A report that comes late could
+        // replace a newer one on the leader and drop a pin; the next report carries the pins.
+        let transport = self.options.transport.clone();
         let identity = self.peer.clone();
         tokio::spawn(async move {
-            let sent = identity
-                .headers(client.post(url))
-                .timeout(Duration::from_secs(2))
-                .json(&body)
-                .send()
-                .await;
+            let send = async {
+                identity
+                    .headers(transport.http().await.post(url))
+                    .json(&body)
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            let sent = tokio::time::timeout(Duration::from_secs(2), send)
+                .await
+                .unwrap_or_else(|_| Err("timed out".to_owned()));
             if let Err(error) = sent {
                 tracing::debug!(%error, "cannot send a view report");
             }
@@ -1227,8 +1225,8 @@ impl Node {
             .or_else(|| self.options.peers.get(&id))
     }
 
-    /// Return true when the overlay is over the soft limit. The leader then rejects client
-    /// proposals. `ViewCheckpoint` entries are exempt.
+    /// Return true when the overlay is over the soft limit. New client writes then wait, and
+    /// membership changes fail. `ViewCheckpoint` entries and lease expiry are exempt.
     pub(super) fn overlay_full(&self) -> bool {
         let (_, _, bytes) = self.state.view;
         bytes > self.options.overlay_max_bytes
@@ -1281,9 +1279,7 @@ impl Node {
     /// The base comes first, then one position read gives the last batch and the covered
     /// index. A switch between the reads makes the check stricter, not weaker. One announcement
     /// serves the demand at a time. A lost proposal is sent again after `CERTIFY_TICKS`. The
-    /// demand ends when the base index reaches it, so an idle cluster stops announcing. The log
-    /// cache sends a record above its row only to a peer whose current process advertised that
-    /// it installs such a base.
+    /// demand ends when the base index reaches it, so an idle cluster stops announcing.
     pub(in crate::node) fn certify_base(&mut self) -> Result<()> {
         self.note_base();
         if self.raw.raft.state != StateRole::Leader {
@@ -1346,80 +1342,15 @@ impl Node {
 }
 
 impl Node {
-    /// The voters, each with the process of its last transport frame.
-    fn clock_voters(&self) -> BTreeMap<u64, Option<u64>> {
-        let id = self.options.id;
-        self.raw
-            .raft
-            .prs()
-            .conf()
-            .voters()
-            .ids()
-            .iter()
-            .map(|voter| {
-                let process = match voter == id {
-                    true => Some(crate::peer::process_id()),
-                    false => self.raw.store().process(voter),
-                };
-                (voter, process)
-            })
-            .collect()
-    }
-
-    /// Give the clock check the term and the voters of this leader. With `probe`, send a clock
-    /// probe to each other voter. A manual transport has no peer routes, so the check is off.
-    /// The node also calls it at once when Raft applies a configuration change or a voter
-    /// process changes, so the next batch admission sees the new voters.
-    pub(in crate::node) fn tick_clock(&mut self, probe: bool) {
-        #[cfg(test)]
-        let manual = self.manual_transport && !self.clock_in_manual;
-        #[cfg(not(test))]
-        let manual = self.manual_transport;
-        if manual {
+    /// Give the writer clock the term that this member leads. A manual transport leaves the
+    /// clock unmanaged, so a DST open gets its gate at once.
+    pub(in crate::node) fn tick_clock(&mut self) {
+        if self.manual_transport {
             return;
         }
-        let leader = self.raw.raft.state == StateRole::Leader;
-        if !leader {
-            self.writer.clock().stand_down();
-            return;
-        }
-        let voters = self.clock_voters();
-        self.writer
-            .clock()
-            .configure(self.raw.raft.term, self.options.id, voters.clone());
-        self.writer.clock().observe();
-        if !probe || self.manual_transport {
-            return;
-        }
-        for &peer in voters.keys().filter(|peer| **peer != self.options.id) {
-            let Some(address) = self
-                .state
-                .members
-                .members
-                .get(&peer)
-                .and_then(|member| member.peer_ur_ls.first())
-            else {
-                continue;
-            };
-            let url = format!("{}{PROBE_ROUTE}", crate::cluster::url(address));
-            let request = self.peer.headers(self.options.transport.http.post(url));
-            let clock = self.writer.clock().clone();
-            let probe = clock.probe();
-            tokio::spawn(async move {
-                let sent = (clock.mono_ms)();
-                let replied = async {
-                    let body = ProbeRequest { nonce: probe.nonce };
-                    let response = request.timeout(PROBE_TIMEOUT).json(&body).send().await?;
-                    response.error_for_status()?.json::<ProbeReply>().await
-                };
-                match replied.await {
-                    Ok(reply) => {
-                        let received = (clock.mono_ms)();
-                        clock.sample(peer, probe, reply, sent, received);
-                    }
-                    Err(error) => tracing::debug!(%error, peer, "a clock probe failed"),
-                }
-            });
+        match self.raw.raft.state == StateRole::Leader {
+            true => self.writer.clock().lead(self.raw.raft.term),
+            false => self.writer.clock().stand_down(),
         }
     }
 }
@@ -1447,7 +1378,9 @@ impl Node {
     /// leader and its writer keeps retrying. See `Handoff::step`.
     pub(super) fn tick_writer_health(&mut self) {
         let leader = self.raw.raft.state == StateRole::Leader;
-        let wait = TICK * HANDOFF_TIMEOUTS * self.raw.raft.election_timeout() as u32;
+        let wait = self.options.raft_timing.tick()
+            * HANDOFF_TIMEOUTS
+            * self.raw.raft.election_timeout() as u32;
         let paused = self.worker.control.paused();
         let held = self.apply_held_at.is_some() || paused.is_some();
         let (term, transferee) = (self.raw.raft.term, self.raw.raft.lead_transferee);
@@ -1556,11 +1489,13 @@ impl Node {
             return;
         };
         let url = format!("{}{WRITE_PROBE_ROUTE}", crate::cluster::url(address));
-        let request = self.peer.headers(self.options.transport.http.post(url));
+        let transport = self.options.transport.clone();
+        let identity = self.peer.clone();
         let events = self.events.clone();
         tokio::spawn(async move {
             let replied = async {
                 let body = WriteProbeRequest { member, nonce };
+                let request = identity.headers(transport.http().await.post(url));
                 let response = request.timeout(REPLY_WAIT).json(&body).send().await?;
                 response.error_for_status()?.json::<WriteProbeReply>().await
             };
@@ -1642,8 +1577,13 @@ pub(super) struct DstWriter {
 
 #[cfg(test)]
 impl DstWriter {
-    pub(super) fn db(&self) -> Option<Arc<slatedb::Db>> {
+    pub(super) fn db(&self) -> Option<Arc<crate::state::shared::WriterDb>> {
         self.open.as_ref().map(|open| open.db.clone())
+    }
+
+    /// The admin of the open writer. Its clock is the writer clock.
+    pub(super) fn admin(&self) -> Option<Arc<slatedb::admin::Admin>> {
+        self.open.as_ref().map(|open| open.admin.clone())
     }
 
     pub(super) async fn close(&mut self) {
@@ -1670,11 +1610,9 @@ impl Node {
         let term = self.raw.raft.term;
         let publisher = self.writer.publisher(fault::Health::default().begin());
         let clock = self.writer.clock();
-        // The node does not manage the clock, so the gate comes at once and has no check.
+        // The node does not manage the clock, so the gate comes at once with no term.
         let gate = clock.gate().await;
-        let Some((db, stored)) = open_writer(&publisher, clock, &gate).await? else {
-            return Ok(false);
-        };
+        let (db, stored) = open_writer(&publisher, &gate).await?;
         let db = Arc::new(db);
         let close = || db.close_with_options(slatedb::config::CloseOptions { flush_type: None });
         if deposed {
@@ -1682,10 +1620,7 @@ impl Node {
             return Ok(true);
         }
         let tick = clock::floor(&db.manifest()).max(stored);
-        if !clock.pass(tick).await {
-            let _ = close().await;
-            return Ok(false);
-        }
+        clock.note_stored(tick);
         gate.floor(tick);
         // The lead must be unchanged after the open.
         let leading = (self.raw.raft.state == StateRole::Leader, self.raw.raft.term);
@@ -1831,6 +1766,21 @@ impl Node {
     pub(super) fn dst_pins(&self) -> HashSet<uuid::Uuid> {
         self.pinned_checkpoints()
     }
+
+    /// The writer time of the stored state. See `clock::stored_floor`.
+    pub(super) async fn dst_stored_time(&self) -> Result<i64> {
+        clock::stored_floor(self.writer.admin()).await
+    }
+
+    /// An admin at the later of the machine clock and the stored writer time. A writer that
+    /// opens now starts at that time or later, and its GC reads that clock.
+    pub(super) async fn dst_writer_admin(&self) -> Result<slatedb::admin::Admin> {
+        let gate = clock::Gate::unchecked();
+        clock::raise_to_stored(self.writer.admin(), &gate).await?;
+        let source = self.writer.source();
+        let builder = slatedb::admin::Admin::builder(source.state(), source.store.clone());
+        Ok(builder.with_system_clock(gate).build())
+    }
 }
 
 mod clock;
@@ -1842,10 +1792,10 @@ mod rejected;
 mod write_proof;
 mod writer;
 pub(super) use clock::Clock;
-use clock::PROBE_TIMEOUT;
 #[cfg(test)]
-pub(super) use clock::{probe_nonce, Gate};
-pub(crate) use clock::{Millis, ProbeReply, ProbeRequest, PROBE_ROUTE};
+pub(super) use clock::Gate;
+#[cfg(test)]
+pub(crate) use clock::Millis;
 use defragment::Defragment;
 #[cfg(test)]
 use defragment::DefragmentStep;
@@ -1863,4 +1813,4 @@ mod materialize_tests;
 mod record_tests;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

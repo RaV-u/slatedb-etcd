@@ -80,8 +80,19 @@ pub(crate) const DETACH_STATE_PUT: u8 = 23;
 pub(crate) const GONE_STATE_DELETE: u8 = 24;
 /// Delete each object in the shared database, then report it as not found.
 pub(crate) const NOT_FOUND_STATE_DELETE: u8 = 25;
+/// Hold every SST read until the mode changes. Each held read adds an `entered` permit.
+pub(crate) const HOLD_SST_GET: u8 = 26;
+/// Fail every read, list, put, and multipart upload of the shared database with a retryable
+/// error, like an S3 outage that returns 503. Claims beside it still succeed.
+pub(crate) const STATE_OUTAGE: u8 = 27;
 
 impl FaultStore {
+    /// True for a list in the shared database during `STATE_OUTAGE`.
+    fn outage(&self, prefix: Option<&Path>) -> bool {
+        self.mode.load(Ordering::SeqCst) == STATE_OUTAGE
+            && prefix.is_some_and(|prefix| format!("{prefix}/").contains("shared/state/"))
+    }
+
     pub fn new(inner: Arc<dyn ObjectStore>) -> Self {
         Self {
             inner,
@@ -150,6 +161,14 @@ fn state(path: &Path) -> bool {
     path.as_ref().contains("shared/state/")
 }
 
+/// A retryable error, as for a 503 reply of S3.
+fn outage() -> Error {
+    Error::Generic {
+        store: "injected",
+        source: std::io::Error::other("injected outage").into(),
+    }
+}
+
 fn error() -> Error {
     Error::NotSupported {
         source: std::io::Error::new(std::io::ErrorKind::Unsupported, "injected failure").into(),
@@ -180,6 +199,9 @@ impl ObjectStore for FaultStore {
         {
             self.entered.add_permits(1);
             return Err(error());
+        }
+        if self.mode.load(Ordering::SeqCst) == STATE_OUTAGE && state(path) {
+            return Err(outage());
         }
         let order = Ordering::SeqCst;
         if state(path)
@@ -241,12 +263,18 @@ impl ObjectStore for FaultStore {
         options: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>> {
         self.stall(path).await;
+        if self.mode.load(Ordering::SeqCst) == STATE_OUTAGE && state(path) {
+            return Err(outage());
+        }
         self.inner.put_multipart_opts(path, options).await
     }
 
     async fn get_opts(&self, path: &Path, options: GetOptions) -> Result<GetResult> {
         self.read.lock().unwrap().insert(path.to_string());
         self.lag(path).await;
+        if self.mode.load(Ordering::SeqCst) == STATE_OUTAGE && state(path) {
+            return Err(outage());
+        }
         if path.as_ref().contains("shared/bootstrap") {
             self.hold(STALL_BOOTSTRAP_READ).await;
         }
@@ -282,6 +310,10 @@ impl ObjectStore for FaultStore {
                 path: path.to_string(),
                 source: std::io::Error::new(std::io::ErrorKind::NotFound, "injected loss").into(),
             });
+        }
+        if mode == HOLD_SST_GET && path.as_ref().ends_with(".sst") {
+            self.entered.add_permits(1);
+            self.hold(HOLD_SST_GET).await;
         }
         if mode == DELAY_SST_GET && path.as_ref().ends_with(".sst") {
             let delay = self.delay_ms.load(Ordering::SeqCst);
@@ -349,10 +381,16 @@ impl ObjectStore for FaultStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        if self.outage(prefix) {
+            return Box::pin(futures::stream::once(async { Err(outage()) }));
+        }
         self.inner.list(prefix)
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        if self.outage(prefix) {
+            return Err(outage());
+        }
         self.inner.list_with_delimiter(prefix).await
     }
 

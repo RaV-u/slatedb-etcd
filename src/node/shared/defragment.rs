@@ -4,15 +4,19 @@ use super::*;
 
 /// One Defragment on the leader writer.
 pub(in crate::node) struct Defragment {
-    pub(super) db: Arc<slatedb::Db>,
+    pub(super) db: Arc<crate::state::shared::WriterDb>,
     pub(super) admin: Arc<slatedb::admin::Admin>,
     /// The SlateDB clock of `db`. No compaction job is submitted after its term ends.
     pub(super) owner: Option<Arc<clock::Gate>>,
+    /// Shared by the Defragments of this writer, so a retry joins a job that still runs.
+    pub(super) last_rewrite: Arc<crate::state::maintenance::LastRewrite>,
     pub(super) progress: Arc<Progress>,
     /// The newest applied announcement on this member.
     pub(super) announced: tokio::sync::watch::Receiver<Option<uuid::Uuid>>,
     pub(super) leadership: tokio::sync::watch::Receiver<(bool, u64)>,
     pub(super) term: u64,
+    /// The polling deadline of the compaction. See `maintenance::COMPACT_WAIT`.
+    pub(super) compact_wait: Duration,
     /// A test pause before a step: (step, reached, resume).
     pub(super) pause: Option<(
         DefragmentStep,
@@ -44,6 +48,22 @@ impl std::error::Error for TermEnded {}
 /// The longest time that a Defragment waits for its compacted checkpoint.
 const DEFRAGMENT_WAIT: Duration = Duration::from_secs(20);
 
+/// The error of a Defragment step that failed while this member still leads. Stored data that does
+/// not decode is `DataLoss`, as for a read. Anything else is retryable: a store error, a refused
+/// ID time, and a compaction or manifest wait that did not end in time. A newer compaction job
+/// can stand above the writer clock; the writer then opens again above it. See
+/// `fault::id_time_refused`.
+fn failure(error: anyhow::Error) -> KvError {
+    if fault::id_time_refused(&error) {
+        KvError::new(
+            tonic::Code::Unavailable,
+            "a newer compaction job stands above the writer clock; retry",
+        )
+    } else {
+        KvError::read_failure(error)
+    }
+}
+
 impl Defragment {
     /// Flush, compact every SST into one sorted run, and wait until this member applied the
     /// announcement of a checkpoint at or beyond the completed compaction manifest. An
@@ -70,13 +90,8 @@ impl Defragment {
                       error: anyhow::Error| {
             if !leads(leadership) || error.chain().any(|cause| cause.is::<TermEnded>()) {
                 lost()
-            } else if fault::id_time_refused(&error) {
-                KvError::new(
-                    tonic::Code::Unavailable,
-                    "a newer compaction job stands above the writer clock; retry",
-                )
             } else {
-                KvError::storage(error)
+                failure(error)
             }
         };
         self.pause_at(DefragmentStep::Flush).await;
@@ -91,7 +106,12 @@ impl Defragment {
             true => Ok(()),
             false => Err(anyhow::Error::new(TermEnded)),
         };
-        let compacted = crate::state::maintenance::compact_all(&self.admin, &allowed);
+        let compacted = crate::state::maintenance::compact_all(
+            &self.admin,
+            &allowed,
+            &self.last_rewrite,
+            self.compact_wait,
+        );
         let compacted_manifest_id = match compacted.await {
             Ok(id) => id,
             Err(error) => return Err(failed(&self.leadership, error)),
@@ -153,4 +173,23 @@ async fn checkpoint_covers_compaction(
         .await?
         .iter()
         .any(|listed| listed.id == checkpoint && listed.manifest_id >= compacted_manifest_id))
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+
+    /// Stored data that does not decode stays `DataLoss` for a Defragment, unlike a timeout.
+    /// The corrupt case raises the process-wide corrupt-read counter, so it takes the lock of
+    /// the tests that count it.
+    #[tokio::test]
+    async fn corrupt_data_stays_data_loss() {
+        let _counted = crate::node::read::fault_tests::COUNTED.lock().await;
+        let corrupt = failure(crate::storage_fault::stored("invalid row"));
+        assert_eq!(corrupt.code, tonic::Code::DataLoss as i32);
+        let timed_out = failure(anyhow::anyhow!(
+            crate::state::maintenance::DEFRAGMENT_TIMED_OUT
+        ));
+        assert_eq!(timed_out.code, tonic::Code::Unavailable as i32);
+    }
 }

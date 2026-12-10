@@ -206,6 +206,7 @@ async fn lose_a_checkpoint_object(lose: Lose) {
         id: "22".into(),
         request,
         credentials: Default::default(),
+        max_learners: None,
     }
     .encode()
     .unwrap();
@@ -262,7 +263,6 @@ async fn lose_a_checkpoint_object(lose: Lose) {
         crate::state::StateCache {
             block_bytes: 1,
             meta_bytes: 1,
-            row_bytes: 0,
             disk_bytes: 0,
         },
         &state_options,
@@ -376,6 +376,7 @@ async fn lose_a_checkpoint_object(lose: Lose) {
         signals,
         reported: None,
         before_replay: None,
+        held: tokio::sync::watch::channel(false).1,
     };
     if deleted {
         executor.state.admin.delete_checkpoint(id).await.unwrap();
@@ -410,7 +411,7 @@ async fn lose_a_checkpoint_object(lose: Lose) {
             panic!("expected a checkpoint result");
         };
         assert_eq!(built.index, 20);
-        assert!(matches!(built.result, Ok(Some(_))));
+        assert!(built.result.is_ok());
         executor.state.close().await.unwrap();
         writer.close().await.unwrap();
         return;
@@ -799,7 +800,7 @@ async fn a_member_that_applies_entries_apart_adopts_a_grouped_checkpoint() {
     assert_eq!(*handles.based.borrow(), 2);
     assert_eq!(handles.queue.len(), 0);
     assert_eq!(apart.view_status().2, 0);
-    let view = apart.read_view().unwrap();
+    let view = apart.read_view();
     let value = view.state().get(b"etcd/current/k").await.unwrap();
     assert!(value.is_some());
     writer.close().await.unwrap();

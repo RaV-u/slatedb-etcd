@@ -2,6 +2,24 @@
 
 use super::*;
 
+/// A digest of every `data/` and `etcd/` row of a state. The length of each key and value comes
+/// before it. Derived meta rows differ between storage modes, so the digest leaves them out.
+pub(super) async fn rows_digest(
+    state: &impl StateRead,
+) -> std::result::Result<u32, slatedb::Error> {
+    let mut digest = 0;
+    for prefix in [&b"data/"[..], b"etcd/"] {
+        let mut scan = state.scan_under(prefix, &Default::default()).await?;
+        while let Some(row) = scan.next().await? {
+            for part in [&row.key, &row.value] {
+                digest = crc32c::crc32c_append(digest, &(part.len() as u64).to_be_bytes());
+                digest = crc32c::crc32c_append(digest, part);
+            }
+        }
+    }
+    Ok(digest)
+}
+
 /// The state that each member view must equal at its applied index.
 ///
 /// The reference applies each committed entry in order with `apply::apply_entries`. It applies
@@ -617,6 +635,7 @@ async fn every_entry_kind_matches_in_a_shared_cluster() {
         id: id.into(),
         request,
         credentials: Default::default(),
+        max_learners: None,
     };
     use crate::cluster::Command as C;
     let url = format!("http://127.0.0.1:{}", 2479 + follower);
@@ -628,6 +647,7 @@ async fn every_entry_kind_matches_in_a_shared_cluster() {
     let publish = C::Publish {
         id: follower,
         client_urls: vec![url.clone()],
+        name: None,
     };
     sim.commit(cluster("publish", publish)).await;
     let member = &sim.nodes[&leader].state.members.members[&follower];

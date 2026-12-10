@@ -16,7 +16,7 @@ impl Node {
     }
 
     /// The checkpoint to start, if one is due.
-    /// `Some(true)` builds a complete image; `Some(false)` only flushes state and truncates.
+    /// `Some(true)` serves a peer or a manual request; `Some(false)` only truncates the log.
     pub(super) fn checkpoint_due(&self) -> Option<bool> {
         // No checkpoint below the record can replace it. `certify_base` raises the base first.
         if self.base_below_record() {
@@ -272,7 +272,6 @@ impl Node {
                     if let Some(change) = command.change.as_ref().filter(|_| !superseded) {
                         self.raw.apply_conf_change(change)?;
                         self.checkpoints.membership_changed(self.state.applied);
-                        self.tick_clock(false);
                         self.prune_write_proofs();
                     }
                     if let Some(LeaseCommand::Expire { id, generation }) = command.lease {
@@ -308,15 +307,28 @@ impl Node {
                                 unreachable!()
                             }
                             Reply::Lease(mut outcome) => {
+                                // A lease stored below this member's minimum TTL lives for the
+                                // minimum, as `renew_lease` and the promotion deadline use it.
+                                let min_ttl = self.options.raft_timing.min_lease_ttl();
                                 if let Ok(response) = &mut outcome.result {
-                                    if let LeaseReply::TimeToLive(response) = response {
-                                        if response.ttl >= 0 {
-                                            if let Some(ttl) =
-                                                self.lease_clock.remaining_secs(response.id)
-                                            {
-                                                response.ttl = ttl;
+                                    match response {
+                                        LeaseReply::TimeToLive(response) => {
+                                            if response.ttl >= 0 {
+                                                if let Some(ttl) =
+                                                    self.lease_clock.remaining_secs(response.id)
+                                                {
+                                                    response.ttl = ttl;
+                                                }
+                                            }
+                                            if response.granted_ttl > 0 {
+                                                response.granted_ttl =
+                                                    response.granted_ttl.max(min_ttl);
                                             }
                                         }
+                                        LeaseReply::KeepAlive(response) if response.ttl > 0 => {
+                                            response.ttl = response.ttl.max(min_ttl);
+                                        }
+                                        _ => {}
                                     }
                                     self.fill_header(response.header_mut());
                                 }
@@ -351,7 +363,6 @@ impl Node {
             Output::Adopted(conf) if self.installing() => drop(conf),
             Output::Adopted(conf) => {
                 shared::reconcile_conf(&mut self.raw, &conf)?;
-                self.tick_clock(false);
                 self.prune_write_proofs();
             }
             Output::RejectedBase(rejected) => self.reject_base(rejected),

@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 
 from rustfs_fixture import STORE_ENV, shared_store, unique_prefix
-from upstream_source import ROOT, INVENTORY, build_tool, checked_source, start_cluster
+from upstream_source import ROOT, build_tool, checked_source, start_cluster, upstream_tests
 
 
 RECIPES = "tests/integration/clientv3/experimental/recipes"
@@ -34,7 +34,7 @@ def fixture_overlay(source, directory, patch, files):
 
 
 def go_cases(source, suite, args):
-    tests = json.loads(INVENTORY.read_text())["tests"]
+    tests = upstream_tests(source)
     if suite in ("go-bench", "fuzz"):
         prefix = "Benchmark" if suite == "go-bench" else "Fuzz"
         targets = sorted({(str(Path(row["file"]).parent), row["name"] if prefix == "Fuzz" else ".")
@@ -289,7 +289,7 @@ def run_suite(source, cases, args, process_suite, required):
                 log_path = args.output / (name + ".jsonl.gz")
                 result = run_go(command, cwd, log_path, args.run, args.suite, required=required)
                 if args.suite == "go-bench":
-                    tests = json.loads(INVENTORY.read_text())["tests"]
+                    tests = upstream_tests(source)
                     expected = {t["name"] for t in tests if t["name"].startswith("Benchmark")
                                 and str(Path(t["file"]).parent) == module}
                     measured = {name.split("/")[0] for name in result["samples"]}

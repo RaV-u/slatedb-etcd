@@ -218,13 +218,10 @@ impl Service {
             return Ok(());
         }
         let (tx, rx) = oneshot::channel();
-        self.events
-            .try_send(Event::WaitRevision(revision, tx))
-            .map_err(|_| Status::unavailable("etcdserver: too many requests"))?;
-        tokio::time::timeout(Duration::from_secs(10), rx)
-            .await
-            .map_err(|_| Status::deadline_exceeded("etcdserver: local apply timed out"))?
-            .map_err(|_| Status::unavailable("etcdserver: node unavailable"))?
+        self.submit(Event::WaitRevision(revision, tx))?;
+        let timed_out = "etcdserver: local apply timed out";
+        wait_reply(rx, Duration::from_secs(10), timed_out)
+            .await?
             .map_err(|e| Status::unavailable(e.error))?;
         Ok(())
     }

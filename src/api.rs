@@ -24,10 +24,10 @@ pub struct ApiState {
     pub(crate) refusals: std::sync::Arc<Refusals>,
     /// Shared mode: the objects that a received format 6 snapshot names.
     pub(crate) shared: std::sync::Arc<crate::state::shared::Source>,
-    /// Shared mode: the wall clock that a clock probe of the leader reads.
-    pub(crate) clock: crate::node::Millis,
     /// Shared mode: the write probes that the leader asks for before a promotion.
     pub(crate) prober: Option<std::sync::Arc<crate::node::Prober>>,
+    /// A read replica answers every write probe with a refusal. See `--replica`.
+    pub(crate) replica: bool,
     /// Serve the fault controls under `/debug`. Off unless a test cluster enables them.
     pub(crate) fault_controls: bool,
 }
@@ -106,7 +106,6 @@ pub fn router(state: ApiState) -> Router {
         .route("/raft", post(raft_message))
         .route(crate::peer::COVERED_ROUTE, post(covered_snapshot))
         .route("/raft/view-ack", post(view_ack))
-        .route(crate::node::PROBE_ROUTE, post(clock_probe))
         .route(crate::node::WRITE_PROBE_ROUTE, post(write_probe))
         .route("/status", get(status))
         .route("/debug/log-stats", get(log_stats))
@@ -175,8 +174,8 @@ async fn raft_message(State(state): State<ApiState>, headers: HeaderMap, body: B
     step_message(state, headers, message, size).await
 }
 
-/// Receive a view snapshot above its checkpoint row. The sender names the process that advertised
-/// the capability, and another process of this member refuses with 409.
+/// Receive a view snapshot above its checkpoint row. The sender names the process of the last
+/// transport frame of this member, and another process of this member refuses with 409.
 async fn covered_snapshot(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -262,7 +261,7 @@ struct ViewAck {
     checkpoints: std::collections::HashSet<uuid::Uuid>,
     /// A manual checkpoint on the member asks the leader to publish through this index.
     publish: Option<u64>,
-    /// The process of a member that installs a base above its checkpoint row.
+    /// The process of the member.
     coverage: Option<u64>,
     /// The health of the member's shared writer. The leader hands the writer after a writer
     /// fault only to a member that reports it.
@@ -291,24 +290,6 @@ async fn view_ack(
     }
 }
 
-/// Return the wall clock of this member to a clock probe of the shared leader. The leader
-/// times the probe, so the reply reads the clock as late as it can.
-async fn clock_probe(
-    State(state): State<ApiState>,
-    headers: HeaderMap,
-    Json(probe): Json<crate::node::ProbeRequest>,
-) -> Response {
-    if let Err(refusal) = admit(&state, &headers) {
-        return (StatusCode::FORBIDDEN, refusal).into_response();
-    }
-    Json(crate::node::ProbeReply {
-        nonce: probe.nonce,
-        process: crate::peer::process_id(),
-        clock_ms: (state.clock)(),
-    })
-    .into_response()
-}
-
 /// Run a write probe of the leader before it promotes this member. The member creates and
 /// deletes a scratch object with the store client of its writer. A member without a prober
 /// answers 404.
@@ -326,12 +307,20 @@ async fn write_probe(
     if probe.member != prober.member() {
         return (StatusCode::CONFLICT, "the probe names another member").into_response();
     }
-    let error = prober.probe().await.err();
+    // A read replica does not probe: it must stay a learner whatever its credentials allow.
+    let error = if state.replica {
+        Some(format!(
+            "member {} runs as a read replica (--replica) and cannot be promoted",
+            probe.member
+        ))
+    } else {
+        prober.probe().await.err().map(|error| format!("{error:#}"))
+    };
     Json(crate::node::WriteProbeReply {
         nonce: probe.nonce,
         process: crate::peer::process_id(),
         store: state.peer.store.clone(),
-        error: error.map(|error| format!("{error:#}")),
+        error,
     })
     .into_response()
 }

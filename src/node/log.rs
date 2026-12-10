@@ -9,10 +9,15 @@ pub(super) const MAX_JOBS: usize = 64;
 pub(super) const MAX_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 /// The owner takes no Ready while this many wait for persistence. Joined jobs keep one Ready
-/// number, but raft-rs keeps a 56-byte record for each Ready until `on_persist_ready`. With
-/// one heartbeat Ready for each 100 ms tick, the limit is 102 s behind a slow write. Other
-/// work also makes Readys, so the limit does not set a time.
+/// number, but raft-rs keeps a 56-byte record for each Ready until `on_persist_ready`.
+/// Heartbeats leave without a Ready, so an idle leader adds none behind a slow write. Proposals
+/// and messages make Readys, so the limit does not set a time.
 pub(super) const MAX_READYS: usize = 1024;
+/// A member whose log worker has run one job this long sends no heartbeat or heartbeat response,
+/// and a leader with other voters steps down, so a member that can write takes the lead. A slow fsync stays far
+/// below it: the slowest seen under 64 KiB write bursts took 2.5 s. A longer election timeout
+/// raises it. See `Node::stall_limit`.
+pub(super) const STALL: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub(super) struct Durable {
     pub hard_state: HardState,
@@ -40,11 +45,11 @@ pub(super) enum Job {
         hs: Option<HardState>,
         snapshot: Option<Snapshot>,
     },
-    /// Truncate the log through `index`. An image is present only when a peer needs one.
+    /// Publish `image` as the record at `index` and truncate the log through `index`.
     Checkpoint {
         conf: raft::eraftpb::ConfState,
         index: u64,
-        image: Option<super::PreparedCheckpoint>,
+        image: super::PreparedCheckpoint,
     },
     #[cfg(test)]
     Panic,
@@ -107,7 +112,7 @@ impl Job {
                 snapshot: Some(snapshot),
                 ..
             } => snapshot.data.len(),
-            Self::Checkpoint { image, .. } => image.as_ref().map_or(0, |image| image.data.len()),
+            Self::Checkpoint { image, .. } => image.data.len(),
             _ => 0,
         }
     }
@@ -173,7 +178,7 @@ impl Executor {
                 .storage
                 .persist(&entries, hs.as_ref(), snapshot.as_ref())?,
             Job::Checkpoint { index, image, conf } => {
-                let attach = replaces_at(&self.storage, index, image.as_ref());
+                let attach = replaces_at(&self.storage, index, &image);
                 // A received snapshot can make this result obsolete.
                 if index > self.storage.snapshot_index() || attach {
                     self.storage
@@ -212,8 +217,8 @@ impl RaftStorage {
         conf: ConfState,
     ) -> Result<()> {
         let prepared = self.prepare_checkpoint(data)?;
-        let attach = replaces_at(self, index, Some(&prepared));
-        self.publish_checkpoint(index, Some(prepared), conf, attach)
+        let attach = replaces_at(self, index, &prepared);
+        self.publish_checkpoint(index, prepared, conf, attach)
     }
 
     /// Return true when the current snapshot record has no transferable image.
@@ -229,10 +234,7 @@ impl RaftStorage {
 /// transferable image, or it names another view checkpoint. A restart or a rebase can move the
 /// base to another checkpoint at the record index when retention deleted the one that the record
 /// names. The log worker and `RaftStorage::checkpoint_with_conf` both use this rule.
-fn replaces_at(storage: &RaftStorage, index: u64, image: Option<&PreparedCheckpoint>) -> bool {
-    let Some(image) = image else {
-        return false;
-    };
+fn replaces_at(storage: &RaftStorage, index: u64, image: &PreparedCheckpoint) -> bool {
     if index != storage.snapshot_index() {
         return false;
     }

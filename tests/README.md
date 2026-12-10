@@ -99,9 +99,14 @@ It does not simulate lease expiry time.
 `--seeds`, default `1,2,3`, selects the shared state schedules. Three members share one
 in-memory object store, and the simulation drives the leader writer one step at a time. The
 schedules stop members between writer steps, open late writers, fail SST writes, partition a
-member, and run retention and GC. After every step each member's view must equal an apply-only
+member, and run retention and GC. Clients put keys and delete acknowledged keys: one key, a
+range, or one key in a transaction. After every step each member's view must equal an apply-only
 reference at the same index. The simulated writer compacts only on request, so GC deletes the
 same SSTs on every replay. Each run writes `shared-seed-N.json`.
+`shared_store_schedules_with_skewed_clocks` runs the same schedules with skewed wall clocks. A
+member runs up to one hour ahead or behind, and SlateDB must refuse no writer time.
+`SLATEDB_DST_CLOCK_SEEDS`, default `4,8`, selects its seeds. The default seeds reach each skewed
+case: a stored time ahead, a writer open behind it, and GC after a clock step ahead.
 The scheduler controls disk execution, completion delivery, and apply jobs.
 A 1 KiB cache forces asynchronous reads. Each schedule checks all four log pool limits.
 It injects read and write failure, restart, and late read completion after a term change.
@@ -148,6 +153,8 @@ python3 scripts/check-compat.py --tags upstream --all-capabilities \
   --output results/etcd-all-capabilities.json
 ```
 
+This command also runs the tests that build without tags. Add `--tagged-only` to skip them, as CI
+does, because the default profile already runs them.
 The adapter runs single-voter, three-voter, client TLS, and peer TLS configurations.
 Both profile commands now run all imported capability tests without capability skips.
 The three upstream Maintenance TODO helpers have local implementations.
@@ -217,6 +224,19 @@ python3 scripts/check-compat.py --tags failpoints --run '^TestFailpointRecovery$
   --output results/ci/failpoints.json
 python3 scripts/check-compat.py --suite downstream --output results/ci/downstream.json
 ```
+
+The downstream suite calls 108 original Kubernetes storage cases from k8s.io/apiserver v0.34.1.
+Fifty-five cases use the etcd3 store, and 53 cases use the watch cache on that store.
+They call all 54 exported test functions of `pkg/storage/testing`.
+Each case runs on three service members and on reference etcd, and all pass on both.
+Most cases share one cluster per backend and delete all keys first.
+Two progress cases share a cluster with a 1 s progress interval.
+Three cases watch from revision 1, so each starts a new cluster.
+The storage test refuses `SLATEDB_DOWNSTREAM_ENDPOINTS`, so it never deletes keys on a supplied
+cluster.
+The watch cache `WatchFromZero` case is not included, because it changes unexported fields.
+Upstream skips eight `List` subtests for the watch cache on each backend.
+These skips mark the report as not complete.
 
 Do not enable `fault-injection` in a deployment build.
 The test-only file selector can exit a process.

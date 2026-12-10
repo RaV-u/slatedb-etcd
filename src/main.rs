@@ -48,7 +48,7 @@ use std::path::PathBuf;
 
 use anyhow::{ensure, Context, Result};
 use clap::Parser;
-use slatedb_etcd::node::LogMemory;
+use slatedb_etcd::node::{LogMemory, RaftTiming};
 use slatedb_etcd::server::{Server, ServerConfig};
 
 static LONG_VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -71,6 +71,9 @@ struct Args {
     /// Persistent member ID. Keep it with its data directory.
     #[arg(long)]
     id: u64,
+    /// Human-readable member name in member lists, as etcd's flag. The default is `node-<ID>`.
+    #[arg(long)]
+    name: Option<String>,
     #[command(flatten)]
     object_store: slatedb_etcd::object::Args,
     /// Client listener address. Remote listeners require --allow-remote.
@@ -146,14 +149,10 @@ struct Args {
     /// Shared mode: a read fails with a retryable error when its view is older than this.
     #[arg(long, default_value = "5m", value_parser = humantime::parse_duration)]
     view_pin_max: std::time::Duration,
-    /// Shared mode: reject client proposals above this overlay size, in bytes. Apply waits
-    /// above twice this size.
+    /// Shared mode: hold new client writes above this overlay size, in bytes, for up to 5 s.
+    /// Apply waits above twice this size.
     #[arg(long, default_value_t = slatedb_etcd::server::DEFAULT_OVERLAY_MAX_BYTES)]
     overlay_max_bytes: u64,
-    /// Shared mode: a new leader does not start its writer while its clock is behind the shared
-    /// writer clock by more than this.
-    #[arg(long, default_value = "5s", value_parser = humantime::parse_duration)]
-    max_clock_skew: std::time::Duration,
     /// Shared mode: `fenced` deletes unpinned old view checkpoints, with a known race against a
     /// new leader. `off` keeps every view checkpoint, so storage grows without a bound.
     #[arg(long, value_enum, default_value = "fenced")]
@@ -164,22 +163,30 @@ struct Args {
     /// Size of one Raft log file. Truncation frees disk space one whole file at a time.
     #[arg(long, default_value_t = slatedb_etcd::storage::DEFAULT_LOG_FILE_BYTES)]
     log_file_bytes: u64,
+    /// Time (in milliseconds) of a heartbeat interval. It is also the Raft tick.
+    #[arg(long, default_value_t = slatedb_etcd::node::DEFAULT_HEARTBEAT_MS)]
+    heartbeat_interval: u64,
+    /// Time (in milliseconds) for an election to timeout. At least five heartbeat intervals.
+    #[arg(long, default_value_t = slatedb_etcd::node::DEFAULT_ELECTION_MS)]
+    election_timeout: u64,
     /// Log entry cache budget in bytes.
     #[arg(long, default_value_t = 8 * 1024 * 1024)]
     log_cache_bytes: usize,
     /// State cache budget for SST data blocks, in bytes.
     #[arg(long, default_value_t = 64 * 1024 * 1024)]
     state_block_cache_bytes: u64,
-    /// State cache budget for SST indexes, filters, and stats, in bytes.
-    #[arg(long, default_value_t = 64 * 1024 * 1024)]
-    state_meta_cache_bytes: u64,
-    /// Budget for current rows of linearizable point reads, in bytes. Zero disables the row cache.
-    #[arg(long, default_value_t = 64 * 1024 * 1024)]
-    state_row_cache_bytes: u64,
-    /// Budget for SST parts cached on local disk under `<data-dir>/sst-cache`, in bytes. New SSTs
-    /// go to the cache when they are written. Zero disables the disk cache.
+    /// State cache budget for SST indexes, filters, and stats, in bytes. Default: 1/16 of the
+    /// memory limit (the container's cgroup limit, else the host memory), between 64 MiB and 4 GiB.
+    #[arg(long)]
+    state_meta_cache_bytes: Option<u64>,
+    /// Budget for SST parts cached on local disk under `sst-cache`, in bytes. New SSTs go to the
+    /// cache when they are written. Zero disables the disk cache.
     #[arg(long, default_value_t = 8 * 1024 * 1024 * 1024)]
     state_disk_cache_bytes: u64,
+    /// Directory for the SST disk cache, which uses its `sst-cache` subdirectory. The default is
+    /// the data directory. Another filesystem keeps cache writes away from the Raft log syncs.
+    #[arg(long)]
+    state_disk_cache_dir: Option<PathBuf>,
     /// Logical quota in bytes. Zero selects 2 GiB. A negative value disables the quota.
     #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
     quota_backend_bytes: i64,
@@ -199,6 +206,13 @@ struct Args {
     /// Reject member changes that would violate the quorum health checks.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     strict_reconfig_check: bool,
+    /// The most learners that the membership can hold, as etcd's flag. The leader's value applies.
+    #[arg(long, default_value_t = slatedb_etcd::cluster::DEFAULT_MAX_LEARNERS)]
+    max_learners: u32,
+    /// Run as a read replica: a learner that serves reads and Watch and is never promoted. It
+    /// fails the leader's write probe, so `member promote` refuses it.
+    #[arg(long)]
+    replica: bool,
     /// Join after MemberAdd, with a new directory and the assigned member ID.
     #[arg(long)]
     join: bool,
@@ -254,6 +268,7 @@ async fn run(args: Args) -> Result<()> {
         .init();
     let config = ServerConfig {
         id: args.id,
+        name: args.name,
         cluster_id: args.cluster_id,
         dir: args.dir,
         listen: args.listen,
@@ -290,10 +305,12 @@ async fn run(args: Args) -> Result<()> {
         },
         state_cache: slatedb_etcd::state::StateCache {
             block_bytes: args.state_block_cache_bytes,
-            meta_bytes: args.state_meta_cache_bytes,
-            row_bytes: args.state_row_cache_bytes,
+            meta_bytes: args
+                .state_meta_cache_bytes
+                .unwrap_or_else(slatedb_etcd::state::auto_meta_cache_bytes),
             disk_bytes: args.state_disk_cache_bytes,
         },
+        state_disk_cache_dir: args.state_disk_cache_dir,
         quota_bytes: args.quota_backend_bytes,
         quota_warning_fraction: args.quota_warning_fraction,
         auto_compaction: slatedb_etcd::compactor::Retention::parse(
@@ -302,17 +319,26 @@ async fn run(args: Args) -> Result<()> {
         )?,
         auth_token: args.auth_token,
         strict_reconfiguration: args.strict_reconfig_check,
+        max_learners: args.max_learners,
+        replica: args.replica,
         join: args.join,
         restore_snapshot: args.restore_snapshot,
         view_max_age: args.view_max_age,
         view_pin_max: args.view_pin_max,
         overlay_max_bytes: args.overlay_max_bytes,
-        max_clock_skew: args.max_clock_skew,
         view_retention: args.view_retention,
         fault_controls: args.enable_fault_controls,
+        raft_timing: RaftTiming::new(args.heartbeat_interval, args.election_timeout)?,
+        host_services: Default::default(),
     };
+    let meta_cache_bytes = config.state_cache.meta_bytes;
     let mut server = Server::start(config).await?;
-    tracing::info!(node = args.id, listen = %server.client_addr(), "Node started");
+    tracing::info!(
+        node = args.id,
+        listen = %server.client_addr(),
+        meta_cache_bytes,
+        "Node started"
+    );
     tokio::select! {
         result = server.wait() => result,
         result = tokio::signal::ctrl_c() => {

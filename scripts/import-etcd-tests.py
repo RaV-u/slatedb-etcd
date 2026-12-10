@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Import the common suite and index every upstream Go test at a pinned revision."""
+"""Import the common suite and count every upstream Go test at a pinned revision."""
 
 import argparse
-from collections import Counter
 import hashlib
 import json
 from pathlib import Path
-import re
 import subprocess
+
+from upstream_source import require_clean_tests, test_counts, upstream_tests
 
 PIN = "a0614505aff9b8ff469e9c59c2d979a5936d13f4"
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,6 +22,8 @@ def main():
                                        text=True).strip()
     if revision != PIN:
         raise SystemExit(f"Expected etcd v3.6.5 at {PIN}; found {revision}")
+    # Check the source before the first write, so a changed checkout leaves no partial import.
+    require_clean_tests(source)
     target = ROOT / "tests/compat"
     copied = []
     for path in sorted((source / "tests/common").glob("*.go")):
@@ -59,28 +61,10 @@ import (
                         str(ROOT / "tests/upstream" / patch)], cwd=ROOT, check=True)
     copied.append({"source": str(path.relative_to(source)), "target": "upstream_client_test.go",
                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
-    tests = []
-    imported_sources = {item["source"] for item in copied}
-    for path in sorted(source.rglob("*_test.go")):
-        text = path.read_text()
-        rel = str(path.relative_to(source))
-        family = "/".join(path.relative_to(source).parts[:2])
-        for match in re.finditer(r"^func ((?:Test|Fuzz|Benchmark|Example)\w*)\s*\(", text, re.M):
-            if rel in imported_sources:
-                disposition = "imported-common-suite"
-            elif rel.startswith("tests/robustness/model/"):
-                disposition = "upstream-model-dependency"
-            elif rel.startswith(("tests/e2e/", "tests/integration/")):
-                disposition = "requires-etcd-server-or-process-adapter"
-            else:
-                disposition = "upstream-internal-test"
-            tests.append({"file": rel, "line": text.count("\n", 0, match.start()) + 1,
-                          "name": match[1], "family": family, "disposition": disposition})
+    tests = upstream_tests(source, {item["source"] for item in copied})
     report = {"repository": "https://github.com/etcd-io/etcd", "tag": "v3.6.5",
               "revision": revision, "scope": "Top-level Go test, fuzz, benchmark, and example functions.",
-              "imports": copied, "families": dict(sorted(Counter(t["family"] for t in tests).items())),
-              "dispositions": dict(sorted(Counter(t["disposition"] for t in tests).items())),
-              "tests": tests}
+              "imports": copied, **test_counts(tests)}
     destination = ROOT / "tests/upstream"
     destination.mkdir(exist_ok=True)
     (destination / "etcd-inventory.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -93,7 +77,7 @@ import (
             "// Adapted for SlateDB etcd. See tests/upstream/README.md for local changes.\n\n", 1)
         path.write_text(text)
     subprocess.run(["gofmt", "-w", *map(str, target.glob("upstream_*.go"))], check=True)
-    print(f"Imported {len(copied)} files; indexed {len(tests)} upstream functions.")
+    print(f"Imported {len(copied)} files; counted {len(tests)} upstream functions.")
 
 
 if __name__ == "__main__":

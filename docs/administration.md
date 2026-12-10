@@ -48,13 +48,20 @@ Peer TLS requires client certificates. Keep peer and client trust roots separate
 The peer listener carries Raft, forwarded requests, and trusted diagnostic controls.
 The client listener carries only gRPC services and cannot supply a forwarded peer identity.
 Remote listeners require `--allow-remote` and mutual TLS on separate ports.
-See [remote storage](remote-storage.md). Certificate reload remains future work.
-The server does not generate automatic TLS certificates.
+See [remote storage](remote-storage.md).
+Certificate, key, and CA files reload without a restart; see
+[configuration](configuration.md#tls-and-auth).
+`--auto-tls` and `--peer-auto-tls` generate self-signed certificates, as in etcd. See
+[configuration](configuration.md#tls-and-auth).
 
 ## Member changes
 
 MemberAdd, MemberAddAsLearner, MemberUpdate, MemberRemove, and MemberPromote use the official API.
-Use a learner when replacing or adding a server. The service allows one learner at a time.
+Use a learner when replacing or adding a server. `--max-learners` sets how many learners the
+membership can hold, one by default as in etcd. The leader's value applies to each add.
+Unlike an etcd learner, a learner here serves linearizable reads and Watch, so extra learners
+can serve reads. A joining learner gets a checkpoint name, not the database, from the
+leader. It reads the checkpoint from S3 to rebuild its key index, which can fill its SST disk cache.
 
 1. Add its peer URL with `etcdctl member add NAME --learner --peer-urls=URL`.
 2. Start the new process with the returned member ID, `--join`, and the same cluster ID.
@@ -64,6 +71,36 @@ Use a learner when replacing or adding a server. The service allows one learner 
    state mode, the learner must also prove write access to the shared state. The first call
    then fails with a retryable error and starts the check. Call it again after some seconds.
 5. Use `move-leader ID` when the new voter should become leader.
+
+### Read replicas
+
+A read replica is a learner started with `--replica`. It serves reads and Watch like any learner.
+While it runs with the flag, `member promote` fails with `FailedPrecondition` whatever its S3
+credentials allow. A voter started with the flag stops with an error. A replica needs only read
+access to the shared state.
+
+Add each replica as a learner and start it with `--join --replica`. Each one uses a learner slot.
+Set `--max-learners` on the voters to the number of replicas plus one, so that a new voter can still
+join as a learner. Remove a replica with `member remove`.
+
+What a client sees on a replica:
+
+- Linearizable reads use ReadIndex through the leader and wait for the replica to apply that
+  index, so they are as fresh as on the leader.
+- Serializable reads and Watch use the replica's applied state, which can trail the leader. Its
+  lag is the leader's `etcd_server_proposals_applied_total` minus the replica's.
+  Serializable reads that move between replicas are not monotonic.
+- Writes are forwarded to the leader. The reply waits until the replica has applied the write,
+  so a later read on the same replica sees it.
+
+Clients reach replicas through explicit endpoints: clientv3 auto-sync drops learners. One way is
+a TCP load balancer or a Kubernetes Service per zone over that zone's replicas, with
+`/readyz?exclude=non_learner` as the health check (plain `/readyz` fails on a learner, as in
+etcd), and the clients of the zone (for example kube-apiserver
+`--etcd-servers`) pointed at it.
+
+Each replica adds leader work: its copy of the log and the messages of linearizable reads.
+Measure leader CPU when adding many replicas.
 
 MemberUpdate changes where members dial that peer. As in etcd, a working connection stays open.
 Raft and forwarded requests use the new URL after that connection fails.
@@ -87,6 +124,14 @@ NOSPACE alarms reject writes; deletion and compaction can free logical space bef
 
 Physical Compact waits for the MVCC deletion batch to flush to SlateDB.
 Defragment rewrites the current SST set and waits for the replacement manifest.
+It waits up to 30 s for the compaction and 20 s for its checkpoint. A wait that ends first returns
+`Unavailable`. After a compaction timeout, the compaction goes on, and the next Defragment waits for
+it. Retry until it succeeds. After a checkpoint timeout, or when the leader opens its writer again,
+a retry starts a new compaction.
+Only stored data that does not decode returns `DataLoss`.
+Both are polling deadlines: a store call in progress at a deadline finishes first, and a poll at
+the deadline can still see the job done. The server ends its own wait for the Defragment after 60 s,
+and a client deadline can end the call earlier with `DeadlineExceeded`.
 Neither operation promises immediate filesystem shrinkage. SlateDB retains objects needed by
 checkpoints and reclaims obsolete objects through its own garbage collector.
 
@@ -126,11 +171,13 @@ A backup above a limit returns ResourceExhausted; retry it later. When base swit
 kept segments above the limit, the oldest backup ends with Unavailable.
 See [backups](shared-state.md#backups).
 A restore checks the file in one pass and then writes 4 MiB batches. It writes the rows once into
-the shared database. The second pass must read a file with the checked digest. Another member
-with the same file continues a stopped restore. The restored Raft log starts at N, the copied row
-count plus one. Endpoint status can show a higher applied index after the election. KV responses
-retain the snapshot's MVCC revision until the next modifying transaction. A member serves no
-request until its restore completes, so give startup probes and service start timeouts that time.
+the shared database. The second pass must read a file with the checked digest. Only the member
+that created the restore input writes the rows. The other members wait for it. If it stops, start
+it again with the same file. It continues after the last stored row. The restored Raft log starts
+at N, the copied row count plus one. Endpoint status can show a higher applied index after the
+election. KV responses retain the snapshot's MVCC revision until the next modifying transaction.
+A member serves no request until its restore completes, so give startup probes and service start
+timeouts that time.
 See [the shared restore](shared-state-guide.md#operations).
 
 Downgrade authenticates the administrator and returns Unimplemented.

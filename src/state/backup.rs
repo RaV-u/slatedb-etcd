@@ -343,8 +343,6 @@ impl ImageFile {
             hash: Sha256::new(),
             bytes: 0,
             progress: None,
-            #[cfg(test)]
-            throttle: None,
         };
         Ok(Self {
             payload,
@@ -356,16 +354,9 @@ impl ImageFile {
         })
     }
 
-    /// Store the number of file bytes read in `progress` after each read. A slow read of a large
-    /// row then still shows progress, and a read that hangs shows none.
+    /// Store the number of file bytes read in `progress` after each read, for the progress logs.
     pub(super) fn count_in(&mut self, progress: Arc<std::sync::atomic::AtomicU64>) {
         self.payload.progress = Some(progress);
-    }
-
-    /// Return at most `bytes` from each read, and wait `delay` before it, as a slow disk does.
-    #[cfg(test)]
-    pub(super) fn throttle(&mut self, bytes: usize, delay: Duration) {
-        self.payload.throttle = Some((bytes, delay));
     }
 
     pub(super) fn header(&mut self) -> Result<()> {
@@ -424,21 +415,10 @@ struct Hashing<R> {
     bytes: u64,
     /// Gets `bytes` after each read, if set.
     progress: Option<Arc<std::sync::atomic::AtomicU64>>,
-    #[cfg(test)]
-    throttle: Option<(usize, Duration)>,
 }
 
 impl<R: Read> Read for Hashing<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        #[cfg(test)]
-        let buf = match self.throttle {
-            Some((bytes, delay)) => {
-                std::thread::sleep(delay);
-                let len = buf.len().min(bytes);
-                &mut buf[..len]
-            }
-            None => buf,
-        };
         let n = self.inner.read(buf)?;
         self.hash.update(&buf[..n]);
         self.bytes += n as u64;

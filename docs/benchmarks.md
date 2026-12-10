@@ -108,11 +108,10 @@ The caller waits for Compact. Other workers continue to issue requests.
 The report includes completed compactions and their durations. Put latency includes these waits.
 macOS sampling reads `ps` counters. Both exclude child processes and the controller.
 
-Use `--rustfs` to put one member on a temporary local RustFS server too. The report records the
-RustFS version and binary hash. The client uses HTTP over loopback. CPU and RSS cover the
-etcd-compatible servers.
+Service members always use an object store. Without `--s3-bucket`, the script starts a temporary
+local RustFS server; `--rustfs` asks for it explicitly. The report records the RustFS version and
+binary hash. The client uses HTTP over loopback. CPU and RSS cover the etcd-compatible servers.
 They exclude the RustFS process. The fixture removes its data after the run.
-Linux CI compares the base and head at 300 puts/s. It also checks the head at 1,000 puts/s.
 
 ```sh
 python3 scripts/benchmark-etcd.py --rustfs --requests 6000 --keys 1000 --repeat 3 \
@@ -128,7 +127,7 @@ Object request counts, remote bytes, and provider charges require separate S3 te
 
 The initial 1,000-operation baseline uses 100 keys and 256-byte values.
 It is a smoke-scale measurement on one Apple Silicon host, not a capacity or cross-AZ result.
-The service uses separate 64 MiB weighted caches for SST blocks and SST metadata per member.
+See [configuration](configuration.md#storage-and-log-memory) for the cache budgets of a member.
 Current quota checks use a derived byte counter. Each atomic batch updates only its changed keys.
 Startup rebuilds this counter from stored state. No storage format change is required.
 The previous implementation scanned all logical etcd state before each quota-limited write.

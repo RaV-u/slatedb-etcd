@@ -62,21 +62,14 @@ impl Service {
         let credentials = credentials(&request);
         let forwarded = is_forwarded(&request);
         let (tx, rx) = oneshot::channel();
-        self.events
-            .try_send(Event::Authenticated(
-                credentials.clone(),
-                Box::new(Event::Auth(command, tx)),
-            ))
-            .map_err(|_| Status::unavailable("etcdserver: too many requests"))?;
-        let reply = tokio::time::timeout(Duration::from_secs(10), rx)
-            .await
-            .map_err(|_| Status::deadline_exceeded("etcdserver: auth request timed out"))?
-            .map_err(|_| Status::unavailable("etcdserver: node unavailable"))?;
-        let response = match reply {
+        self.submit(Event::Authenticated(
+            credentials.clone(),
+            Box::new(Event::Auth(command, tx)),
+        ))?;
+        let timed_out = "etcdserver: auth request timed out";
+        let response = match wait_reply(rx, Duration::from_secs(10), timed_out).await? {
             Ok(value) => {
-                let outcome: Outcome<serde_json::Value> =
-                    serde_json::from_value(value).map_err(|e| Status::internal(e.to_string()))?;
-                let mut value = outcome.result.map_err(|e| e.status())?;
+                let mut value = decode::<serde_json::Value>(value)?;
                 value["header"]["member_id"] = serde_json::json!(self.member);
                 serde_json::from_value(value).map_err(|e| Status::internal(e.to_string()))?
             }
@@ -84,7 +77,7 @@ impl Service {
                 self.forward_unary(error.leader_id, path, request.into_inner(), &credentials)
                     .await?
             }
-            Err(error) => return Err(Status::unavailable(error.error)),
+            Err(error) => return Err(node_status(error, "")),
         };
         Ok(Response::new(response))
     }

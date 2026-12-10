@@ -400,14 +400,12 @@ impl RaftStorage {
 
     /// Publish a checkpoint and truncate its covered log in one synced batch.
     ///
-    /// Without an image, the caller must first flush SlateDB through `index`. The flushed state
-    /// and its apply marker then cover the removed entries. With `attach`, an image at the current
-    /// index replaces the record. The log store does not read the image, so the caller that knows
-    /// its format decides.
+    /// With `attach`, an image at the current index replaces the record. The log store does not
+    /// read the image, so the caller that knows its format decides.
     pub(crate) fn publish_checkpoint(
         &mut self,
         index: u64,
-        prepared: Option<PreparedCheckpoint>,
+        prepared: PreparedCheckpoint,
         conf: ConfState,
         attach: bool,
     ) -> Result<()> {
@@ -424,21 +422,13 @@ impl RaftStorage {
         snapshot.mut_metadata().term = self.term(index)?;
         snapshot.mut_metadata().set_conf_state(conf);
         let mut batch = LogBatch::default();
-        let file = match prepared {
-            Some(prepared) => {
-                snapshot.data = prepared.data.to_vec();
-                // A replacement at the same index must not overwrite the referenced file.
-                let generation = match self.checkpoint_file {
-                    Some(old) if attach && old.index == index => old.generation + 1,
-                    _ => 0,
-                };
-                Some(prepared.publish(&self.dir, &snapshot, generation, &mut batch)?)
-            }
-            None => {
-                checkpoint::publish_metadata(&snapshot, &mut batch)?;
-                None
-            }
+        snapshot.data = prepared.data.to_vec();
+        // A replacement at the same index must not overwrite the referenced file.
+        let generation = match self.checkpoint_file {
+            Some(old) if attach && old.index == index => old.generation + 1,
+            _ => 0,
         };
+        let file = Some(prepared.publish(&self.dir, &snapshot, generation, &mut batch)?);
         batch.put(GROUP, IDENTITY.to_vec(), self.identity.clone())?;
         batch.put_value::<ProstCodec, _>(GROUP, HARD_STATE.to_vec(), &self.hard_state)?;
         batch.add_command(GROUP, EngineCommand::Compact { index: index + 1 });
@@ -625,7 +615,7 @@ mod checkpoint_tests {
         let conf = store.snapshot.get_metadata().get_conf_state().clone();
         let prepared = store.prepare_checkpoint(data).unwrap();
         store
-            .publish_checkpoint(index, Some(prepared), conf, attach)
+            .publish_checkpoint(index, prepared, conf, attach)
             .unwrap();
     }
 

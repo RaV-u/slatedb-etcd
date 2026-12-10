@@ -132,8 +132,9 @@ pub(super) struct Cache {
     wanted: RefCell<BTreeMap<u64, u64>>,
     // The leader term of the requests in `wanted`.
     wanted_term: Cell<u64>,
-    // The process of each peer, for the coverage capability. See `PeerProcess`.
-    peers: RefCell<BTreeMap<u64, PeerProcess>>,
+    // The process of the last transport frame of each peer. A member sends a random process ID
+    // with its transport frames, so a restart with the same member ID shows here.
+    peers: RefCell<BTreeMap<u64, Option<u64>>>,
     // Shared mode: the checkpoint and the index of this member's base.
     base: Cell<Option<(uuid::Uuid, u64)>>,
     pub durable: log::Durable,
@@ -471,51 +472,13 @@ impl Cache {
             self.clear_wanted();
         }
     }
-    /// Note the process that sent the last transport frame of `peer`. A new process loses the
-    /// coverage capability of the old one.
+    /// Note the process that sent the last transport frame of `peer`.
     pub fn note_process(&self, peer: u64, process: Option<u64>) {
-        let mut peers = self.peers.borrow_mut();
-        let entry = peers.entry(peer).or_default();
-        if entry.process != process {
-            *entry = PeerProcess {
-                process,
-                advertised: None,
-            };
-        }
-    }
-    /// Note that process `process` of `peer` installs a base above its checkpoint row. A report
-    /// without a process removes the capability.
-    pub fn note_coverage(&self, peer: u64, process: Option<u64>) {
-        self.peers.borrow_mut().entry(peer).or_default().advertised = process;
-    }
-    /// `peer` refused a snapshot that named process `target`. That process loses the capability
-    /// until it reports again. A refusal that comes late, for an earlier process, changes
-    /// nothing. The process of the stream stays, because a stream names it only in its first
-    /// frame. The next report can thus restore the capability in the middle of a stream.
-    pub fn note_refused(&self, peer: u64, target: u64) {
-        let mut peers = self.peers.borrow_mut();
-        if let Some(entry) = peers.get_mut(&peer) {
-            if entry.advertised == Some(target) {
-                entry.advertised = None;
-            }
-        }
+        self.peers.borrow_mut().insert(peer, process);
     }
     /// The process of the last transport frame of `peer`.
     pub fn process(&self, peer: u64) -> Option<u64> {
-        self.peers.borrow().get(&peer)?.process
-    }
-    /// Return true when the current process of `peer` advertised the coverage capability.
-    pub fn coverage_capable(&self, peer: u64) -> bool {
-        self.peers
-            .borrow()
-            .get(&peer)
-            .is_some_and(|entry| entry.process.is_some() && entry.advertised == entry.process)
-    }
-    /// The process of `peer` that advertised the coverage capability, while it runs.
-    pub fn capable_process(&self, peer: u64) -> Option<u64> {
-        self.coverage_capable(peer)
-            .then(|| self.peers.borrow()[&peer].process)
-            .flatten()
+        self.peers.borrow().get(&peer).copied().flatten()
     }
     /// Note the checkpoint and the index of this member's base.
     pub fn note_base(&self, base: Option<(uuid::Uuid, u64)>) {
@@ -530,27 +493,14 @@ impl Cache {
     /// pins none. A received record can also be above the base. The owner records the base once
     /// the base index reaches the record. See `Node::certify_base`.
     pub fn has_image(&self) -> bool {
-        let data = &self.durable.snapshot.data;
-        let stale = match crate::state::transfer::ViewDescriptor::decode(data) {
+        match crate::state::transfer::ViewDescriptor::decode(&self.durable.snapshot.data) {
             Ok(Some(view)) => self
                 .base
                 .get()
-                .is_none_or(|(checkpoint, _)| view.checkpoint().ok() != Some(checkpoint)),
+                .is_some_and(|(checkpoint, _)| view.checkpoint().ok() == Some(checkpoint)),
             _ => false,
-        };
-        crate::state::transfer::sendable(data) && !stale
+        }
     }
-}
-
-/// The process of a peer. A member sends a random process ID with its transport frames and its
-/// `ViewAck` reports. The coverage capability holds only for the process that advertised it, so
-/// a restart with the same member ID loses it at its first frame.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PeerProcess {
-    /// The process of the last transport frame.
-    process: Option<u64>,
-    /// The process whose `ViewAck` advertised the capability.
-    advertised: Option<u64>,
 }
 
 impl Storage for Cache {
@@ -667,17 +617,6 @@ impl Storage for Cache {
                 self.wanted.borrow_mut().insert(to, target);
             }
             return Err(StorageError::SnapshotTemporarilyUnavailable.into());
-        }
-        // A member installs a view record above its checkpoint row only once its current
-        // process advertised that it can. Raft retries after its report.
-        if let Ok(Some(view)) =
-            crate::state::transfer::ViewDescriptor::decode(&self.durable.snapshot.data)
-        {
-            if view.row.is_some_and(|row| row < self.snapshot_index()) && !self.coverage_capable(to)
-            {
-                self.image_wanted.set(true);
-                return Err(StorageError::SnapshotTemporarilyUnavailable.into());
-            }
         }
         self.wanted.borrow_mut().remove(&to);
         Ok(self.durable.snapshot.clone())
@@ -866,10 +805,10 @@ mod tests {
         assert_eq!(cache.wanted_index(), 0);
     }
 
-    /// A record above its checkpoint row goes only to a peer whose current process advertised
-    /// the capability. A new process of the same member loses it.
+    /// A record above its checkpoint row is sendable only while the base of this member has its
+    /// checkpoint.
     #[test]
-    fn a_record_above_its_row_needs_a_capable_process() {
+    fn a_record_above_its_row_needs_the_base_checkpoint() {
         let (_dir, mut storage, mut cache) = stored();
         cache.applied_to(8);
         let id = uuid::Uuid::new_v4();
@@ -882,39 +821,12 @@ mod tests {
             .unwrap();
         // Before a matching base opens, the record pins nothing, so it is not sendable.
         assert!(!cache.has_image());
+        assert!(cache.snapshot(6, 2).is_err());
         cache.note_base(Some((uuid::Uuid::new_v4(), 6)));
         assert!(!cache.has_image());
         cache.note_base(Some((id, 6)));
         assert!(cache.has_image());
-        assert!(cache.snapshot(6, 2).is_err());
-        cache.note_process(2, Some(7));
-        cache.note_coverage(2, Some(7));
-        assert!(cache.coverage_capable(2));
         assert_eq!(cache.snapshot(6, 2).unwrap().get_metadata().index, 6);
-        // A frame of the same member without a process ends the capability.
-        cache.note_process(2, None);
-        assert!(!cache.coverage_capable(2));
-        assert!(cache.snapshot(6, 2).is_err());
-        // A new process of this binary reports the capability. Its stream named it first.
-        cache.note_process(2, Some(9));
-        assert!(!cache.coverage_capable(2));
-        cache.note_coverage(2, Some(9));
-        assert!(cache.coverage_capable(2));
-        assert_eq!(cache.capable_process(2), Some(9));
-        // A late 409 for an earlier process leaves the new one capable.
-        cache.note_refused(2, 7);
-        assert_eq!(cache.capable_process(2), Some(9));
-        // A refusal for the current process ends the capability until it reports again. Its
-        // report restores the match also in the middle of its stream.
-        cache.note_refused(2, 9);
-        assert!(!cache.coverage_capable(2));
-        cache.note_coverage(2, Some(9));
-        assert!(cache.coverage_capable(2));
-        // A late report of an earlier process does not count for the current one.
-        cache.note_coverage(2, Some(7));
-        assert!(!cache.coverage_capable(2));
-        cache.note_coverage(2, Some(9));
-        assert!(cache.coverage_capable(2));
     }
 
     #[test]
@@ -988,33 +900,8 @@ mod tests {
         let (peer, mut replies) = mpsc::channel(8);
         let mut node = Node::open_with_transport(
             NodeOptions {
-                client_peers: BTreeMap::new(),
-                transport: crate::tls::Transport::default(),
-                require_peer_tls: false,
-                view_max_age: std::time::Duration::from_secs(10),
-                view_pin_max: std::time::Duration::from_secs(300),
-                overlay_max_bytes: 1 << 30,
-                max_clock_skew: std::time::Duration::from_secs(5),
-                view_retention: Default::default(),
-                restore: None,
-                object_store: crate::object::Config::Test(
-                    crate::object::test_store(dir.path()),
-                    "root".into(),
-                ),
-                quota_bytes: 0,
-                quota_warning_fraction: 0.0,
-                auto_compaction: None,
-                strict_reconfiguration: false,
-                join: false,
-                id: 1,
                 cluster_id: "quota".into(),
-                dir: dir.path().to_owned(),
-                peers: (1..=3).map(|id| (id, format!("127.0.0.1:{id}"))).collect(),
-                snapshot_every: 0,
-                snapshot_min_bytes: 0,
-                log_file_bytes: 256 * 1024,
-                log_memory: LogMemory::default(),
-                state_cache: Default::default(),
+                ..crate::node::tests::options(dir.path())
             },
             events,
             Some(BTreeMap::from([(2, peer)])),

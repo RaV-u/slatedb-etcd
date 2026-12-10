@@ -11,9 +11,12 @@ mod auth;
 mod cluster;
 mod forwarding;
 mod health;
+pub(crate) use health::{http_router as health_router, version_router};
 mod lease;
 mod maintenance;
 mod watch;
+#[cfg(test)]
+pub(crate) use watch::{MAX_WAITING_CREATES, PARTIAL_PAGE_STOPS};
 
 use crate::mvcc::{self, Outcome};
 use crate::node::Event;
@@ -85,6 +88,47 @@ pub(crate) struct Servers {
 /// Range of a large prefix succeeds as it does on etcd.
 pub(crate) const MAX_RANGE_RESPONSE_BYTES: usize = i32::MAX as usize;
 
+/// The largest KV message that etcd's gRPC server receives: its 1.5 MiB `--max-request-bytes`
+/// plus 512 KiB of gRPC overhead. The node checks the 1.5 MiB limit on each proposed write.
+const MAX_REQUEST_MESSAGE_BYTES: usize = crate::node::MAX_REQUEST_BYTES + 512 * 1024;
+
+/// Give a message that is over the decode limit grpc-go's status. Tonic answers `OutOfRange`,
+/// and etcd's gRPC server answers `ResourceExhausted` with this text.
+pub(crate) fn map_oversize<B>(mut response: axum::http::Response<B>) -> axum::http::Response<B> {
+    let headers = response.headers();
+    if headers
+        .get("grpc-status")
+        .is_none_or(|status| status != "11")
+    {
+        return response;
+    }
+    let Some(encoded) = headers.get("grpc-message").and_then(|m| m.to_str().ok()) else {
+        return response;
+    };
+    // Tonic percent-encodes the message, for example each space as `%20`.
+    let message = encoded
+        .replace("%20", " ")
+        .replace("%2C", ",")
+        .replace("%3A", ":");
+    let size = |prefix: &str| {
+        let rest = message.split(prefix).nth(1)?;
+        rest.split(' ').next()?.parse::<u64>().ok()
+    };
+    let (Some(found), Some(limit)) = (
+        size("decoded message length too large: found "),
+        size("the limit is: "),
+    ) else {
+        return response;
+    };
+    let text = format!("grpc: received message larger than max ({found} vs. {limit})");
+    let headers = response.headers_mut();
+    headers.insert("grpc-status", axum::http::HeaderValue::from_static("8"));
+    if let Ok(value) = axum::http::HeaderValue::from_str(&text) {
+        headers.insert("grpc-message", value);
+    }
+    response
+}
+
 impl Servers {
     pub(crate) fn new(
         member: u64,
@@ -102,7 +146,7 @@ impl Servers {
                 .max_encoding_message_size(64 * 1024 * 1024),
             auth: auth_server::AuthServer::new(service.clone()),
             kv: KvServer::new(service.clone())
-                .max_decoding_message_size(1536 * 1024)
+                .max_decoding_message_size(MAX_REQUEST_MESSAGE_BYTES)
                 .max_encoding_message_size(MAX_RANGE_RESPONSE_BYTES),
             lease: lease_server::LeaseServer::new(service.clone()),
             watch: watch_server::WatchServer::new(service)
@@ -120,6 +164,10 @@ impl Servers {
             .route_service("/etcdserverpb.KV/{*method}", self.kv)
             .route_service("/etcdserverpb.Lease/{*method}", self.lease)
             .route_service("/etcdserverpb.Watch/{*method}", self.watch)
+            // The same status mapping as `app::App`, for callers of this router.
+            .layer(axum::middleware::map_response(
+                |response: axum::response::Response| async move { map_oversize(response) },
+            ))
     }
 }
 
@@ -148,32 +196,16 @@ impl Service {
         })
     }
 
+    /// Queue `event` for the node. A full queue fails at once.
+    fn submit(&self, event: Event) -> Result<(), Status> {
+        self.events
+            .try_send(event)
+            .map_err(|_| Status::unavailable("etcdserver: too many requests"))
+    }
+
     // A forwarded result can supply a revision for the next local STM read.
     async fn local_barrier(&self) -> Result<(), Status> {
-        let (tx, rx) = oneshot::channel();
-        self.events
-            .try_send(Event::LinearRead(
-                RequestOp {
-                    request: Some(Op::RequestRange(RangeRequest {
-                        key: vec![0],
-                        limit: 1,
-                        ..Default::default()
-                    })),
-                },
-                tx,
-            ))
-            .map_err(|_| Status::unavailable("etcdserver: too many requests"))?;
-        let value = tokio::time::timeout(Duration::from_secs(10), rx)
-            .await
-            .map_err(|_| {
-                Status::deadline_exceeded("etcdserver: local apply timed out; outcome unknown")
-            })?
-            .map_err(|_| Status::unavailable("etcdserver: node unavailable"))?
-            .map_err(|e| Status::unavailable(e.error))?;
-        let outcome: Outcome =
-            serde_json::from_value(value).map_err(|e| Status::internal(e.to_string()))?;
-        outcome.result.map_err(|e| e.status())?;
-        Ok(())
+        health::read_check(&self.events, false, Duration::from_secs(10)).await
     }
 
     async fn execute(
@@ -183,11 +215,6 @@ impl Service {
         credentials: crate::auth::Credentials,
     ) -> Result<ResponseOp, Status> {
         let request = RequestOp { request: Some(op) };
-        if request.encoded_len() > 1536 * 1024 {
-            return Err(Status::resource_exhausted(
-                "etcdserver: request is too large",
-            ));
-        }
         mvcc::validate(&request).map_err(|e| e.status())?;
         if let Some(response) = self.local_read(&request, &credentials).await? {
             return Ok(response);
@@ -218,24 +245,51 @@ impl Service {
         };
         let (tx, rx) = oneshot::channel();
         let event = Event::Kv(request, tx);
-        self.events
-            .try_send(Event::Authenticated(credentials, Box::new(event)))
-            .map_err(|_| Status::unavailable("etcdserver: too many requests"))?;
-        let reply = tokio::time::timeout(wait, rx)
-            .await
-            .map_err(|_| {
-                Status::deadline_exceeded("etcdserver: request timed out; outcome unknown")
-            })?
-            .map_err(|_| Status::unavailable("etcdserver: node unavailable"))?;
+        self.submit(Event::Authenticated(credentials, Box::new(event)))?;
+        let reply = wait_reply(rx, wait, TIMED_OUT).await?;
         drop(read_permit);
         match (reply, redirect) {
             (Ok(reply), _) => reply.into_outcome().result.map_err(|e| e.status()),
             (Err(error), Some((op, credentials))) if error.error == "not leader" => {
                 self.forward_kv(error.leader_id, op, &credentials).await
             }
-            (Err(error), _) => Err(Status::unavailable(format!("etcdserver: {}", error.error))),
+            (Err(error), _) => Err(node_status(error, "etcdserver: ")),
         }
     }
+}
+
+/// The status of a node error. etcd answers a write that it holds too long or cannot queue with
+/// ResourceExhausted "etcdserver: too many requests". The node did not propose it. Other node
+/// errors are Unavailable.
+fn node_status(error: crate::ApiError, prefix: &str) -> Status {
+    if error.error == crate::node::TOO_MANY_REQUESTS {
+        return Status::resource_exhausted(format!("etcdserver: {}", error.error));
+    }
+    Status::unavailable(format!("{prefix}{}", error.error))
+}
+
+/// The deadline error of a request whose outcome the member does not know.
+const TIMED_OUT: &str = "etcdserver: request timed out; outcome unknown";
+
+/// Wait up to `limit` for the `reply` of the node. `timed_out` is the message of the deadline
+/// error.
+async fn wait_reply<T>(
+    reply: oneshot::Receiver<T>,
+    limit: Duration,
+    timed_out: &'static str,
+) -> Result<T, Status> {
+    tokio::time::timeout(limit, reply)
+        .await
+        .map_err(|_| Status::deadline_exceeded(timed_out))?
+        .map_err(|_| Status::unavailable("etcdserver: node unavailable"))
+}
+
+/// Decode the JSON outcome of a node reply.
+fn decode<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Result<T, Status> {
+    serde_json::from_value::<Outcome<T>>(value)
+        .map_err(|e| Status::internal(e.to_string()))?
+        .result
+        .map_err(|e| e.status())
 }
 
 fn forward<T>(body: T) -> Request<T> {
@@ -301,72 +355,65 @@ fn is_forwarded<T>(request: &Request<T>) -> bool {
         && request.metadata().contains_key("x-slatedb-forwarded")
 }
 
+impl Service {
+    /// Run one KV request. `response` takes the typed response out of the reply.
+    async fn kv<T, R>(
+        &self,
+        request: Request<T>,
+        op: fn(T) -> Op,
+        response: fn(Resp) -> Option<R>,
+    ) -> Result<Response<R>, Status> {
+        let credentials = credentials(&request);
+        let forwarded = is_forwarded(&request);
+        let reply = self
+            .execute(op(request.into_inner()), forwarded, credentials)
+            .await?;
+        reply
+            .response
+            .and_then(response)
+            .map(Response::new)
+            .ok_or_else(|| Status::internal("unexpected response"))
+    }
+}
+
 #[tonic::async_trait]
 impl Kv for Service {
     async fn range(
         &self,
         request: Request<RangeRequest>,
     ) -> Result<Response<RangeResponse>, Status> {
-        let credentials = credentials(&request);
-        let forwarded = is_forwarded(&request);
-        match self
-            .execute(
-                Op::RequestRange(request.into_inner()),
-                forwarded,
-                credentials,
-            )
-            .await?
-            .response
-        {
-            Some(Resp::ResponseRange(r)) => Ok(Response::new(r)),
-            _ => Err(Status::internal("unexpected response")),
-        }
+        self.kv(request, Op::RequestRange, |response| match response {
+            Resp::ResponseRange(r) => Some(r),
+            _ => None,
+        })
+        .await
     }
 
     async fn put(&self, request: Request<PutRequest>) -> Result<Response<PutResponse>, Status> {
-        let credentials = credentials(&request);
-        let forwarded = is_forwarded(&request);
-        match self
-            .execute(Op::RequestPut(request.into_inner()), forwarded, credentials)
-            .await?
-            .response
-        {
-            Some(Resp::ResponsePut(r)) => Ok(Response::new(r)),
-            _ => Err(Status::internal("unexpected response")),
-        }
+        self.kv(request, Op::RequestPut, |response| match response {
+            Resp::ResponsePut(r) => Some(r),
+            _ => None,
+        })
+        .await
     }
 
     async fn delete_range(
         &self,
         request: Request<DeleteRangeRequest>,
     ) -> Result<Response<DeleteRangeResponse>, Status> {
-        let credentials = credentials(&request);
-        let forwarded = is_forwarded(&request);
-        match self
-            .execute(
-                Op::RequestDeleteRange(request.into_inner()),
-                forwarded,
-                credentials,
-            )
-            .await?
-            .response
-        {
-            Some(Resp::ResponseDeleteRange(r)) => Ok(Response::new(r)),
-            _ => Err(Status::internal("unexpected response")),
-        }
+        self.kv(request, Op::RequestDeleteRange, |response| match response {
+            Resp::ResponseDeleteRange(r) => Some(r),
+            _ => None,
+        })
+        .await
     }
 
     async fn txn(&self, request: Request<TxnRequest>) -> Result<Response<TxnResponse>, Status> {
-        let credentials = credentials(&request);
-        let forwarded = is_forwarded(&request);
-        match self
-            .execute(Op::RequestTxn(request.into_inner()), forwarded, credentials)
-            .await?
-            .response
-        {
-            Some(Resp::ResponseTxn(r)) => Ok(Response::new(r)),
-            _ => Err(Status::internal("unexpected response")),
-        }
+        self.kv(request, Op::RequestTxn, |response| match response {
+            Resp::ResponseTxn(r) => Some(r),
+            _ => None,
+        })
+        .await
     }
 
     async fn compact(
@@ -377,24 +424,12 @@ impl Kv for Service {
         let forwarded = is_forwarded(&request);
         let request = request.into_inner();
         let (tx, rx) = oneshot::channel();
-        self.events
-            .try_send(Event::Authenticated(
-                credentials.clone(),
-                Box::new(Event::EtcdCompact(request, tx)),
-            ))
-            .map_err(|_| Status::unavailable("etcdserver: too many requests"))?;
-        let reply = tokio::time::timeout(Duration::from_secs(10), rx)
-            .await
-            .map_err(|_| {
-                Status::deadline_exceeded("etcdserver: request timed out; outcome unknown")
-            })?
-            .map_err(|_| Status::unavailable("etcdserver: node unavailable"))?;
-        let mut response = match reply {
-            Ok(value) => {
-                let outcome: Outcome<CompactionResponse> =
-                    serde_json::from_value(value).map_err(|e| Status::internal(e.to_string()))?;
-                outcome.result.map_err(|e| e.status())?
-            }
+        self.submit(Event::Authenticated(
+            credentials.clone(),
+            Box::new(Event::EtcdCompact(request, tx)),
+        ))?;
+        let mut response = match wait_reply(rx, Duration::from_secs(10), TIMED_OUT).await? {
+            Ok(value) => decode::<CompactionResponse>(value)?,
             Err(error) if error.error == "not leader" && !forwarded => {
                 let channel = self.peer_channel(error.leader_id).await?;
                 let result = KvClient::new(channel)
@@ -413,7 +448,7 @@ impl Kv for Service {
                 }
                 result?.into_inner()
             }
-            Err(error) => return Err(Status::unavailable(format!("etcdserver: {}", error.error))),
+            Err(error) => return Err(node_status(error, "etcdserver: ")),
         };
         if let Some(header) = &mut response.header {
             header.member_id = self.member;
@@ -425,6 +460,45 @@ impl Kv for Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review of #225: the public router maps an oversize KV message to grpc-go's status, as
+    /// `app::App` does. etcd answers `ResourceExhausted` above 2 MiB.
+    #[tokio::test]
+    async fn the_router_answers_an_oversize_message_as_etcd() {
+        let (events, _receiver) = mpsc::channel(4);
+        let router = service(
+            1,
+            events,
+            &BTreeMap::new(),
+            crate::auth::TokenIssuer::parse("simple").unwrap(),
+            crate::tls::Transport::default(),
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut kv = crate::proto::etcdserverpb::kv_client::KvClient::new(channel)
+            .max_encoding_message_size(8 << 20);
+        let put = PutRequest {
+            key: b"k".to_vec(),
+            value: vec![b'v'; 2 << 20],
+            ..Default::default()
+        };
+        let status = kv.put(put).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status:?}");
+        assert!(
+            status
+                .message()
+                .starts_with("grpc: received message larger than max ("),
+            "{status:?}"
+        );
+        assert!(status.message().ends_with(" vs. 2097152)"), "{status:?}");
+    }
 
     /// Start a LIST through the KV handler and take the reply sender the node would hold.
     async fn start_range() -> (
@@ -496,5 +570,20 @@ mod tests {
             started.elapsed(),
             crate::node::WIDE_READ_LIMIT + Duration::from_secs(10)
         );
+    }
+
+    /// etcd's ErrGRPCTooManyRequests: a write that the leader held or could not queue.
+    #[test]
+    fn a_held_write_fails_with_etcds_too_many_requests() {
+        let error = |message: &str| crate::ApiError {
+            error: message.into(),
+            leader_id: 1,
+        };
+        let status = node_status(error(crate::node::TOO_MANY_REQUESTS), "");
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(status.message(), "etcdserver: too many requests");
+        let status = node_status(error("not leader"), "etcdserver: ");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(status.message(), "etcdserver: not leader");
     }
 }

@@ -87,17 +87,15 @@ pub(crate) fn sendable(data: &[u8]) -> bool {
     matches!(ViewDescriptor::decode(data), Ok(Some(_)))
 }
 
-/// The object path of the state database and its cache.
+/// The object path of the state database.
 pub struct Location {
     root: String,
-    pub(crate) cache: super::StateCache,
 }
 
 impl Location {
-    pub(crate) fn new(root: &str, cache: super::StateCache) -> Arc<Self> {
+    pub(crate) fn new(root: &str) -> Arc<Self> {
         Arc::new(Self {
             root: root.to_owned(),
-            cache,
         })
     }
 

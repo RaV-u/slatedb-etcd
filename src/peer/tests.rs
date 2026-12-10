@@ -49,8 +49,8 @@ async fn server_with(
             store: store.map(str::to_owned),
         },
         refusals: std::sync::Arc::new(crate::api::Refusals::new(refused.clone())),
-        clock: std::sync::Arc::new(|| 0),
         prober: None,
+        replica: false,
         fault_controls: false,
     });
     let task = tokio::spawn(crate::tls::serve(listener, router, None));
@@ -608,36 +608,37 @@ fn covered_snapshot(process: Option<u64>) -> Message {
 }
 
 /// This binary takes a snapshot above its row only when it names this process. A snapshot for
-/// another process of the member gets 409 before Raft, and the sender falls back.
+/// another process of the member gets 409 before Raft.
 #[tokio::test]
 async fn a_snapshot_above_its_row_must_name_the_receiver_process() {
     let (address, mut received, _task) = server().await;
     let client = reqwest::Client::new();
-    let url = format!("http://{address}/raft");
-    let traffic = crate::metrics::PeerTraffic::default();
+    let url = format!("http://{address}{COVERED_ROUTE}");
     for target in [None, Some(process_id().wrapping_add(1))] {
-        let delivery = post_snapshot(
-            &client,
-            &url,
-            &"stream-test".into(),
-            covered_snapshot(target),
-            &traffic,
-        )
-        .await;
-        assert_eq!(delivery, Delivery::Refused, "target {target:?}");
+        let mut request = Identity::from("stream-test").headers(client.post(&url));
+        if let Some(target) = target {
+            request = request.header(TARGET_PROCESS, target.to_string());
+        }
+        let body = covered_snapshot(target).encode_to_vec();
+        let response = request.body(body).send().await.unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::CONFLICT,
+            "{target:?}"
+        );
     }
     assert!(received.try_recv().is_err());
     // The named process passes the check. This test server has no shared state, so the open of
     // the checkpoint fails later with an ordinary error.
-    let delivery = post_snapshot(
+    let sent = post_snapshot(
         &client,
-        &url,
+        &format!("http://{address}/raft"),
         &"stream-test".into(),
         covered_snapshot(Some(process_id())),
-        &traffic,
+        &crate::metrics::PeerTraffic::default(),
     )
     .await;
-    assert_eq!(delivery, Delivery::Failed);
+    assert!(!sent);
 }
 
 /// A member on another bucket or prefix cannot open the checkpoints of this store. Its stream,

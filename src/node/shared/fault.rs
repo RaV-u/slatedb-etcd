@@ -14,9 +14,12 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
-/// The first wait after a storage error or a clock refusal. It doubles up to `RETRY_CAP`.
+/// The first wait after a storage error or a clock refusal. It doubles up to `RETRY_CAP`. A
+/// writer that fails a SlateDB storage call already retried it 30 times, see
+/// `state::WRITER_STORE_RETRIES`. A short cap lets the new writer drain the overlay soon after a
+/// long outage ends. One open every 5 s is little load on a failing store.
 const RETRY_FIRST: Duration = Duration::from_secs(1);
-const RETRY_CAP: Duration = Duration::from_secs(30);
+const RETRY_CAP: Duration = Duration::from_secs(5);
 /// The first wait after a data error. It doubles up to `DATA_RETRY_CAP`.
 const DATA_RETRY_FIRST: Duration = Duration::from_secs(30);
 const DATA_RETRY_CAP: Duration = Duration::from_secs(5 * 60);
@@ -127,7 +130,7 @@ pub(in crate::node) fn id_time_refused(error: &anyhow::Error) -> bool {
 /// the `Db`, and the status then reports `Panic` for every kind of error. A call on the closed
 /// `Db` returns the stored error, which keeps its kind.
 pub(super) async fn closed(
-    db: &slatedb::Db,
+    db: &crate::state::shared::WriterDb,
     status: &tokio::sync::watch::Receiver<slatedb::DbStatus>,
 ) -> Result<()> {
     let Some(reason) = status.borrow().close_reason else {
@@ -492,7 +495,7 @@ impl TaskHealth {
     ///
     /// At most one such close is pending. A newer one aborts the older close, whose writer
     /// later epochs fenced. `Writer::stop` waits for the pending close within its limit.
-    pub(super) fn abandon(&self, db: Arc<slatedb::Db>) {
+    pub(super) fn abandon(&self, db: Arc<crate::state::shared::WriterDb>) {
         let close = tokio::spawn(async move {
             let options = slatedb::config::CloseOptions { flush_type: None };
             let close = db.close_with_options(options);
@@ -827,3 +830,7 @@ mod hold_tests;
 #[cfg(test)]
 #[path = "clock_handoff_tests.rs"]
 mod clock_tests;
+
+#[cfg(test)]
+#[path = "clock_skew_tests.rs"]
+mod clock_skew_tests;

@@ -24,6 +24,8 @@ use crate::object::cluster_claim;
 
 mod adopt;
 mod restore;
+mod writer_db;
+pub(crate) use writer_db::WriterDb;
 #[cfg(test)]
 pub(crate) mod tests;
 pub use restore::Restore;
@@ -83,6 +85,28 @@ pub(crate) struct Source {
     /// every replay.
     #[cfg(test)]
     pub(crate) manual_compaction: std::sync::atomic::AtomicBool,
+    /// Tests: the retries of each store call of the writer, in place of `WRITER_STORE_RETRIES`.
+    #[cfg(test)]
+    pub(crate) writer_retries: Mutex<Option<u32>>,
+    /// Tests: the next this many base opens fail with a storage error, as in a store outage.
+    #[cfg(test)]
+    pub(crate) unavailable_opens: std::sync::atomic::AtomicU32,
+    /// Tests: the same for the membership reads of the publisher.
+    #[cfg(test)]
+    pub(crate) unavailable_member_reads: std::sync::atomic::AtomicU32,
+}
+
+/// Tests: fail with a storage error while `left` is not zero, and count it down.
+#[cfg(test)]
+pub(crate) fn injected_outage(left: &std::sync::atomic::AtomicU32) -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if left
+        .fetch_update(Relaxed, Relaxed, |left| left.checked_sub(1))
+        .is_ok()
+    {
+        return Err(slatedb::Error::unavailable("an injected outage".into()).into());
+    }
+    Ok(())
 }
 
 /// The checkpoints that this member uses, and the ones that retention deletes.
@@ -180,8 +204,16 @@ impl Source {
             !self.fail_opens.load(std::sync::atomic::Ordering::Relaxed),
             "an injected open failure"
         );
+        #[cfg(test)]
+        injected_outage(&self.unavailable_opens)?;
         let opening = self.reserve_open(id)?;
-        let base = Base::open(self.store.clone(), &self.state(), id, self.cache.clone()).await?;
+        let base = Base::open(
+            self.store.clone(),
+            &self.state(),
+            id,
+            Some(self.cache.clone()),
+        )
+        .await?;
         let base = Arc::new(base);
         // The reservation ends only after the base is pinned.
         self.pins
@@ -324,11 +356,14 @@ impl Source {
 
     /// Open the writer of a leader with `clock` as its SlateDB clock. See
     /// `node::shared::clock::Gate`.
-    pub async fn open_writer_on(
+    pub(crate) async fn open_writer_on(
         &self,
         clock: Arc<dyn slatedb_common::clock::SystemClock>,
-    ) -> Result<Db> {
-        self.build_writer(slatedb_settings(), Some(clock)).await
+    ) -> Result<WriterDb> {
+        let db = self
+            .build_writer(leader_writer_settings(), Some(clock))
+            .await?;
+        Ok(WriterDb::new(db))
     }
 
     async fn build_writer(
@@ -344,8 +379,12 @@ impl Source {
         if let Some(error) = *self.fail_writers.lock().unwrap() {
             return Err(error());
         }
-        #[cfg(test)]
         let mut settings = settings;
+        settings.object_store_max_retries = Some(WRITER_STORE_RETRIES);
+        #[cfg(test)]
+        if let Some(retries) = *self.writer_retries.lock().unwrap() {
+            settings.object_store_max_retries = Some(retries);
+        }
         #[cfg(test)]
         if self
             .manual_compaction
@@ -356,6 +395,10 @@ impl Source {
                     .scheduler_options
                     .insert("min_compaction_sources".into(), "1000000".into());
             }
+            // Without its own compactions the writer would stop flushing at `L0_MAX_SSTS` L0
+            // SSTs and wait for a compaction that only the test submits.
+            settings.l0_max_ssts = 256;
+            settings.l0_max_ssts_per_key = 256;
         }
         let mut builder = Db::builder(self.state(), self.store.clone())
             .with_db_cache(self.cache.clone(), 0)
@@ -512,14 +555,14 @@ pub(crate) fn retired(
 /// reported. Other checkpoints are not ours.
 ///
 /// Deletion writes the manifest without an epoch check, so a deposed writer could delete a
-/// checkpoint that the new leader's members pin. With `epoch`, retention reads the manifest
-/// before each deletion and stops when another writer holds a newer epoch.
+/// checkpoint that the new leader's members pin. Retention thus reads the manifest before each
+/// deletion and stops when another writer than the one at `epoch` holds it.
 pub(crate) async fn retain(
     admin: &slatedb::admin::Admin,
     source: &Source,
     reported: &HashSet<uuid::Uuid>,
     keep: usize,
-    epoch: Option<u64>,
+    epoch: u64,
 ) -> Result<()> {
     let views: Vec<_> = view_checkpoints(admin)
         .await?
@@ -530,18 +573,16 @@ pub(crate) async fn retain(
     let retiring = source.begin_retire(&views, reported, keep);
     let mut result = Ok(());
     for id in &retiring.ids {
-        if let Some(epoch) = epoch {
-            let current = admin.read_manifest(None).await.map_err(anyhow::Error::from);
-            match current.map(|manifest| manifest.map(|manifest| manifest.writer_epoch())) {
-                Ok(Some(current)) if current == epoch => {}
-                Ok(current) => {
-                    tracing::warn!(?current, epoch, "a newer writer holds the shared state");
-                    break;
-                }
-                Err(error) => {
-                    result = Err(error);
-                    break;
-                }
+        let current = admin.read_manifest(None).await.map_err(anyhow::Error::from);
+        match current.map(|manifest| manifest.map(|manifest| manifest.writer_epoch())) {
+            Ok(Some(current)) if current == epoch => {}
+            Ok(current) => {
+                tracing::warn!(?current, epoch, "a newer writer holds the shared state");
+                break;
+            }
+            Err(error) => {
+                result = Err(error);
+                break;
             }
         }
         if let Err(error) = admin.delete_checkpoint(*id).await {
@@ -551,30 +592,6 @@ pub(crate) async fn retain(
     }
     drop(retiring);
     result
-}
-
-/// Open the newest `view-` checkpoint at or below index `limit` that holds the membership.
-///
-/// A checkpoint that retention deleted after the listing is skipped. The rebase does not use a
-/// base below its base index.
-async fn newest_base_through(
-    admin: &slatedb::admin::Admin,
-    source: &Source,
-    limit: u64,
-) -> Result<Option<Arc<Base>>> {
-    for (seq, checkpoint) in view_checkpoints(admin).await?.into_iter().rev() {
-        // The name holds a lower bound of `F`. The base holds `F` itself.
-        if seq > limit {
-            continue;
-        }
-        let Some(base) = open_present(source, checkpoint.id).await? else {
-            continue;
-        };
-        if base.applied <= limit && base.get(crate::cluster::KEY).await?.is_some() {
-            return Ok(Some(base));
-        }
-    }
-    Ok(None)
 }
 
 /// Open checkpoint `id`, or return `None` when it is gone: retention deleted it, or deletes it
@@ -685,6 +702,12 @@ pub(crate) fn offline_source(
         fail_writers: Default::default(),
         #[cfg(test)]
         manual_compaction: Default::default(),
+        #[cfg(test)]
+        writer_retries: Default::default(),
+        #[cfg(test)]
+        unavailable_opens: Default::default(),
+        #[cfg(test)]
+        unavailable_member_reads: Default::default(),
     }))
 }
 
@@ -1151,6 +1174,11 @@ pub(crate) struct Handles {
 /// member read through it. SSTs never change, so a cached part stays valid. SlateDB reads
 /// manifests and other objects without a cache tag, so these reads skip the cache.
 ///
+/// The leader also writes each new L0 SST to the cache, so the newest data is local. It does not
+/// write compaction output: that is a second local copy of data that the compactor already
+/// rewrote, and with large values the extra disk writes cut Put throughput (#209). Reads of a
+/// compacted SST fill the cache on demand, as on a follower.
+///
 /// SlateDB 0.18 deprecates `CachedObjectStore` for `slatedb_mirror::ObjectStoreMirror`. The mirror
 /// keeps every SST of the database on disk and has no size bound, so this cache stays for now.
 async fn disk_cache(
@@ -1166,7 +1194,7 @@ async fn disk_cache(
         slatedb::cached_object_store::CachedObjectStore::builder(dir.join(DISK_CACHE), store)
             .with_max_cache_size_bytes(Some(usize::try_from(bytes)?))
             .with_cache_on_flush(true)
-            .with_cache_on_compaction(true)
+            .with_cache_on_compaction(false)
             // The Raft log and the sockets share the descriptor limit. SlateDB keeps up to 1000
             // part files open by default.
             .with_max_open_file_handles(DISK_CACHE_FILES)
@@ -1181,15 +1209,40 @@ async fn disk_cache(
 /// Open part files of the SST disk cache.
 const DISK_CACHE_FILES: usize = 64;
 
-/// The directory of the SST disk cache in the data directory.
+/// The subdirectory of the SST disk cache, in the data directory or in `--state-disk-cache-dir`.
 pub(crate) const DISK_CACHE: &str = "sst-cache";
+
+/// Create the SST disk cache directory, `sst-cache` in `dir` or in the data directory `data`,
+/// and lock it for as long as the node holds the returned file. The lock is on the directory
+/// itself, so a second member fails here whatever path names the same cache.
+pub(crate) fn lock_disk_cache(
+    dir: Option<&std::path::Path>,
+    data: &std::path::Path,
+) -> Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    let cache = dir.unwrap_or(data).join(DISK_CACHE);
+    std::fs::create_dir_all(&cache)
+        .with_context(|| format!("create the disk cache directory {}", cache.display()))?;
+    let file = std::fs::File::open(&cache).with_context(|| format!("open {}", cache.display()))?;
+    // SAFETY: the descriptor belongs to `file` for the whole call.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = std::io::Error::last_os_error();
+        bail!(
+            "the disk cache {} is in use by another member: {error}",
+            cache.display()
+        );
+    }
+    Ok(file)
+}
 
 impl StateMachine {
     /// Bind the data directory `dir` to its namespace in `config`, and open the shared state
     /// with the quota and the store ID of the cluster claim.
+    /// The SST disk cache lives in `cache_dir`, or in `dir` without one.
     pub(crate) async fn open_bound(
         config: &crate::object::Config,
         dir: &std::path::Path,
+        cache_dir: Option<&std::path::Path>,
         cluster: &str,
         member: u64,
         cache: StateCache,
@@ -1213,7 +1266,7 @@ impl StateMachine {
             }
             None => options.clone(),
         };
-        let store = disk_cache(bound.store, dir, cache.disk_bytes).await?;
+        let store = disk_cache(bound.store, cache_dir.unwrap_or(dir), cache.disk_bytes).await?;
         Self::open_shared(store, &bound.root, cluster, cache, &options).await
     }
 
@@ -1245,7 +1298,7 @@ impl StateMachine {
                 .await?
             }
         };
-        let location = transfer::Location::new(&join(root, STATE), cache);
+        let location = transfer::Location::new(&join(root, STATE));
         let state_root = location.root();
         let source = Arc::new(Source {
             store: store.clone(),
@@ -1261,12 +1314,17 @@ impl StateMachine {
             fail_writers: Default::default(),
             #[cfg(test)]
             manual_compaction: Default::default(),
+            #[cfg(test)]
+            writer_retries: Default::default(),
+            #[cfg(test)]
+            unavailable_opens: Default::default(),
+            #[cfg(test)]
+            unavailable_member_reads: Default::default(),
         });
         ensure!(
             state_root == source.state(),
             "shared state has no generations"
         );
-        let rows = Arc::new(rows::RowCache::new(cache.row_bytes));
         let admin = Arc::new(slatedb::admin::Admin::builder(state_root.as_str(), store).build());
         match &options.restore {
             Some(restore) => restore::seed(&source, &admin, restore).await?,
@@ -1309,7 +1367,7 @@ impl StateMachine {
             holders.clone(),
         );
         let reads = shared.live();
-        let mut state = Self::load(admin, location, rows, reads, shared).await?;
+        let mut state = Self::load(admin, location, reads, shared).await?;
         holders.register(&state.metrics.registry)?;
         // The state loads at the row, so its counter and term rows match. The record gives the
         // index and the term of the extension.

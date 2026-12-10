@@ -9,6 +9,7 @@ by default. `--allow-remote` permits remote IPs and DNS names with separate mutu
 | Flag | Meaning and default |
 | --- | --- |
 | `--id` | Required nonzero member ID. Keep it with its existing data directory. |
+| `--name` | Member name in member lists, as in etcd; default `node-<ID>`. |
 | `--listen` | Required client IP and port. |
 | `--allow-remote` | Permit remote addresses with mutual client and peer TLS. |
 | `--peer` | Required, repeatable `ID=IP:PORT` or `ID=URL`. Include the local member. |
@@ -19,6 +20,8 @@ by default. `--allow-remote` permits remote IPs and DNS names with separate mutu
 | `--join` | Join an existing cluster after MemberAdd. Start with a new directory. |
 | `--restore-snapshot` | Restore a native backup into a new directory; conflicts with `--join`. |
 | `--strict-reconfig-check` | `true` by default. Requires an explicit `true` or `false` value. |
+| `--max-learners` | Most learners in the membership; 1 by default, as in etcd. |
+| `--replica` | Run as a learner that is never promoted: a [read replica][read-replicas]. |
 | `--enable-fault-controls` | Serve the `/debug` fault controls. Off by default; tests only. |
 
 Without a separate peer listener, the plaintext port also serves trusted diagnostic controls.
@@ -55,7 +58,13 @@ jwt,pub-key=/path/public.pem,priv-key=/path/private.pem,sign-method=RS256,ttl=30
 Auth starts disabled. Configure users and roles through the official Auth API before enabling it.
 All members must use the same JWT key pair and token settings.
 The default simple-token lifetime is 300 seconds. Auth changes invalidate existing tokens.
-Certificates are read at startup. Automatic generation and certificate reload are unsupported.
+Certificate and key files reload while the member runs, like etcd. Unlike etcd, the trusted CA files
+also reload. A new connection checks the files at most once per second and loads them again after a
+change. Open connections keep their identity. A file that does not load keeps the previous version
+and logs `cannot reload TLS files`; later checks retry it. New connections that start while a check
+runs use the previous files, so the first peer connection after a rotation can fail once and retry.
+Replace each file with a rename. To rotate the CA, first trust a bundle of the old and new CAs, then
+switch the identities, then drop the old CA.
 Keep client and peer trust roots separate. See [security](../SECURITY.md).
 
 ## Monitoring
@@ -73,6 +82,31 @@ fallback when that count is unavailable. Pin the process with `taskset` or set a
 reserve CPUs for other processes. Log I/O uses a separate thread. Embedded servers use the caller's
 runtime. More workers can increase task handoffs. Measure the target workload before changing this
 setting.
+
+## Raft timing
+
+| Flag | Meaning and default |
+| --- | --- |
+| `--heartbeat-interval` | Heartbeat interval in milliseconds, and the Raft tick; 100 by default. |
+| `--election-timeout` | Election timeout in milliseconds; 1000 by default. |
+
+The flags follow etcd: both are positive, the election timeout is at least five heartbeat
+intervals and at most 50 s, and the election timeout counts whole ticks, rounded down. Set the
+heartbeat near the round-trip time between members and the election timeout to about ten
+heartbeats.
+
+Give every member the same values. The lease extension of a new leader must cover a renewal that
+the old leader finished late, and each member derives both from its own flags. While members
+differ, as during a rolling change, a KeepAlive answered by a slow old leader with a longer
+election timeout can promise more TTL than a new leader grants.
+
+The minimum lease TTL is etcd's: 1.5 election timeouts counted in whole ticks (the half tick is
+dropped), times the heartbeat, then rounded up to whole seconds. It is never below two seconds;
+etcd grants one second when its minimum is one. Leases stored with a shorter TTL, for example
+under a shorter election timeout, renew for the minimum. A new leader extends each inherited
+lease by twice the election timeout, the longest randomized election timeout. The writer handoff
+aborts a transfer that Raft still holds after two election timeouts; see
+[shared state](shared-state.md). ReadIndex retries stay on the 100 ms member tick.
 
 ## Watch progress
 
@@ -96,23 +130,44 @@ For example, use `--watch-progress-notify-interval=200ms` for the upstream clien
 | `--log-read-bytes` | 16777216 | Budget for asynchronous log read results. |
 | `--log-term-bytes` | 1048576 | Budget for compressed term metadata. |
 | `--state-block-cache-bytes` | 67108864 | Weight budget for cached SST data blocks. |
-| `--state-meta-cache-bytes` | 67108864 | Budget for cached SST indexes, filters, and stats. |
+| `--state-meta-cache-bytes` | auto (see below) | Budget for SST indexes, filters, and stats. |
 | `--state-disk-cache-bytes` | 8589934592 | Local SST disk cache budget. Zero disables it. |
+| `--state-disk-cache-dir` | data directory | Directory that holds the disk cache in `sst-cache`. |
 
 The read budget must hold one maximum entry. An encoded entry cannot exceed 8 MiB.
-The two state cache budgets add up to 128 MiB by default. Each must be positive.
-Keep the metadata budget above total SST metadata. With 32-byte keys and 256-byte values,
-metadata is about 2% of live SST data.
+Both state cache budgets must be positive. The block cache is 64 MiB by default. The metadata
+budget defaults to 1/16 of the memory limit of the process, between 64 MiB and 4 GiB. The limit is
+the memory limit of the cgroup at the root of `/sys/fs/cgroup`, else the host memory. A container
+with its own cgroup namespace, the default for Docker and Kubernetes on cgroup v2, sees its own
+limit there. A limit set lower in the hierarchy, such as a systemd `MemoryMax` on the service or its
+slice, does not count; set `--state-meta-cache-bytes` there. The member logs the
+budget at start. The metadata cache fills as SSTs are read or written, so its
+memory grows with the data up to the budget. The metadata of an SST that compaction replaced stays
+until the cache evicts it, so a small database with many updates can also fill the budget. SST
+metadata is about 1.5-2% of SST data. A point read whose SST index is not cached reads the whole
+index, about 1 MB for a 64 MiB SST, so keep the budget above the metadata: about 1.5 GiB for 10M
+keys of 1 KiB. Set `--state-meta-cache-bytes` to bound it explicitly.
 
-The disk cache keeps SST parts in `sst-cache` under the data directory. The member writes each new
-SST to it, and reads that miss the memory caches use it before the object store. Without it, a
-random read of data larger than the block cache goes to the object store. On a 1M-key random-read
-benchmark against RustFS, the disk cache raised throughput from about 2k to 14k ops/s. A block cache
-that holds the read set raised it to about 27k ops/s.
+The disk cache keeps SST parts in `sst-cache` under the data directory, or under
+`--state-disk-cache-dir` when it is set. The leader writes each new L0 SST to it, but not compaction
+output, and reads that miss the memory caches use it before the object store and fill it. Without
+it, a random read of data larger than the block cache goes to the object store. On a 1M-key
+random-read benchmark against RustFS, the disk cache raised throughput from about 2k to 14k ops/s. A
+block cache that holds the read set raised it to about 27k ops/s.
 
-The budget is per member, on the volume of the data directory. Leave space for the Raft log
-beside it. The cache keeps at most 64 part files open. A budget of zero stops the caching, but
-it does not delete the files that are already in `sst-cache`.
+The budget is per member, on the volume of the cache directory. Leave space for the Raft log
+when both share a volume. The cache keeps at most 64 part files open. A budget of zero stops the
+caching, but it does not delete the files that are already in `sst-cache`.
+
+The cache writes each new L0 SST and each part that a read fills without syncing it, so the kernel
+writes it back in bursts. On a shared disk the Raft log syncs wait behind those bursts, which raises
+write tail latency, much as etcd recommends a dedicated disk for its WAL. `--state-disk-cache-dir`
+puts the cache on another disk or filesystem. Give each member its own directory. While its cache is
+enabled, a member locks the `sst-cache` directory and refuses to start when another member holds it,
+whatever path or link names it. The cache evicts any file under `sst-cache`, so keep the data
+directory and other files out of that tree. The cache is only a copy of the object store, so the
+directory can be empty or lost at a restart. Moving the cache does not delete the files in the old
+location.
 
 An automatic checkpoint truncates the Raft log through the base index of the member.
 It needs both `--snapshot-every` applied entries and `--snapshot-min-bytes` appended log bytes.
@@ -138,7 +193,7 @@ Native backups and `Maintenance.Snapshot` stream from a pinned checkpoint with b
 The image has no size limit, but each row has a 64 MiB limit. The overlay segments that backups
 keep after a base switch count against `--overlay-max-bytes`; see
 [administration](administration.md#maintenance-and-storage).
-A peer snapshot names a checkpoint of the shared database. It copies no data.
+A peer snapshot names a checkpoint of the shared database, not its contents.
 See [log pool accounting](architecture.md#bounded-log-pools) for admission and recovery rules.
 
 ## Automatic compaction
@@ -178,121 +233,28 @@ The local Raft log remains necessary. S3 does not replace quorum log durability.
 
 ## Shared state
 
-Shared state, `docs/shared-state.md`, is the only state mode. The leader writes one SlateDB for
-the whole cluster. Each member reads a checkpoint of it, its base, under an in-memory overlay of
-the newer applied batches. The [shared state guide](shared-state-guide.md) covers operation,
-access, and cost.
+Shared state is the only state mode. The leader writes one SlateDB for the whole cluster. Each
+member reads a checkpoint of it, its base, under an in-memory overlay of the newer applied
+batches.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--view-max-age` | `10s` | Age of the oldest unflushed write that starts a flush and checkpoint. |
 | `--view-pin-max` | `5m` | Age after which a read view fails with a retryable error. |
 | `--overlay-max-bytes` | 1073741824 | Leader admission limit of the overlay. Apply waits at 2x. |
-| `--max-clock-skew` | `5s` | Writer clock limit: behind the manifest, or above voters. |
 | `--view-retention` | `fenced` | `fenced` deletes unpinned view checkpoints. `off` keeps all. |
 
-Rules and limits:
+The [shared state guide](shared-state-guide.md) gives the rules of the object store, access,
+checkpoint retention, operations, and cost. The [design](shared-state.md) gives the protocol.
+The writer clock follows these rules:
 
-- Every cluster, also a single member, needs an S3-compatible store. All members use one S3
-  bucket and prefix. Learners and `--join` members are supported.
-  A member refuses peer traffic from another bucket or prefix. See
-  [shared store ID](shared-state-guide.md#shared-store-id).
-- A native backup is exempt from `--view-pin-max`. The overlay segments that backups keep after a
-  base switch count against `--overlay-max-bytes` on each member. See
-  [backups](shared-state.md#backups).
-- The cluster claim `shared/owner.json` stores the quota, the initial voters, and a random store
-  ID. Later starts use that quota. A member with other initial voters refuses to open the writer.
-- A data directory of replicated state mode, or of a member-local store, is not supported. A
-  member refuses to start on it.
 - The leader opens the writer when it takes the lead. The open fences the old writer. The leader
-  then checks that it still leads the same term. It waits until its clock passes the manifest
-  clock and the times of the newest L0 SST ID and compaction job ID. A fence while it still
-  leads opens the writer again.
-- With its clock over `--max-clock-skew` behind, the writer does not start. The member logs an
-  error, sets `clock_alarm` to `behind` in `/status`, exports
-  `slatedb_etcd_shared_clock_skew_milliseconds`, and tries again with a backoff. After three
-  refusals the leader hands over the lead.
-- A leader of several voters probes the clock of each voter every 500 ms. It caps each tick at
-  `--max-clock-skew` above the voter-majority clock that it estimates at admission. A leader
-  clock that is further ahead writes at the cap and sets `clock_alarm` to `ahead`. This is a
-  diagnostic, not a fault.
-- A writer without fresh clock samples of a voter majority waits. `/status` shows
-  `clock.waiting`, and `slatedb_etcd_shared_writer_clock_waiting` is 1. A wait that holds a
-  batch for 30 s is a `stalled` fault. A skew that missing voters could still support is
-  uncertain: the ticks stay at the bound, and `clock.uncertain` shows it without an alarm.
-- One voter has no clock probe. See [Clocks](shared-state.md#clocks).
-- A storage error of the writer keeps the member up. The writer opens again with a backoff, and
-  a member whose path fails hands over the lead. See
-  [writer faults](shared-state.md#writer-faults).
-- MoveLeader first requests a checkpoint of the applied state. It transfers the lead when the
-  applied base covers the applied index of the request, or 3 s after the newest pending
-  MoveLeader request even if the base still trails that index. The new leader then materializes
-  the overlay above the base. The request fails after 10 s if the target does not lead.
-- A new writer, and each explicit publication request, announces the newest checkpoint again
-  when no applied announcement or base covers it. A writer that stopped after a checkpoint and
-  before its announcement committed leaves such a checkpoint.
-- Raft can drop an announcement proposal, for example during a leader transfer. The writer then
-  announces the checkpoint again after a backoff from 100 ms to 2 s, also on an idle cluster. A
-  failed check of the checkpoint list is also tried again. After Raft takes a proposal, the
-  writer checks again after 2 s. A writer does not announce a checkpoint again when the leader
-  applied its announcement, or when its index is at or below the leader's base.
-- A member opens announced checkpoints one at a time. A started open runs to its end, so the
-  base advances under a steady stream of announcements. Only the newest announced checkpoint
-  waits for the next open. A failed open tries again after a backoff from 100 ms to 2 s, also
-  when the member is idle, unless a newer checkpoint waits.
-- Two writer opens can race for the same manifest version. A leader that loses the race opens
-  the writer again, as after a fence.
-- Each member truncates its log through its base index. Its Raft snapshot names the base
-  checkpoint at that index. A member that receives the snapshot opens the checkpoint and adopts
-  it. The base index can be above the checkpoint row when an announcement certified that no
-  entry in between changed state.
-- A follower can ask for a snapshot at its last index, for example after the guard below. A
-  follower's manual checkpoint can also need a base above the leader's base index. The leader
-  then announces its base checkpoint again with its covered index, if it stored no batch above
-  the checkpoint row. Otherwise it publishes a new checkpoint first. One announcement serves
-  each demand, and an idle cluster then appends nothing more.
-- A request of an earlier term can name a suffix that the leader replaced. The leader serves
-  each peer at most its last log index, pinned at the first request, so the follower takes a
-  snapshot and then appends.
-- A member reports whether it installs a base above its checkpoint row, with the ID of its
-  process. The leader extends coverage only while every member reported it. A snapshot above
-  its row uses its own route. A refusal ends the capability of the process that the snapshot
-  named, not of a later one.
-- A restart opens the newest checkpoint. It adopts the checkpoint when the log ends below it. A
-  Raft snapshot record above the newest checkpoint row names its checkpoint, and the restart
-  opens that one at the record index. If retention deleted it, the restart takes the newest
-  checkpoint whose row is between the record row and the record index, and the leader then
-  records and sends that checkpoint. A record that names a checkpoint other than the base is not
-  sent. The leader records the base instead. A leader whose base is below its record takes the
-  record index as a demand.
-- A missing checkpoint object fails a read with a retryable error. In apply it rebuilds the
-  state from the newest checkpoint and replays the local log.
-- A member that waits on its overlay limit adopts a newer checkpoint in process when its log
-  commits the checkpoint index.
-- Defragment runs on the leader. A manual checkpoint returns when the member's base covers the
-  commit index. `--restore-snapshot` seeds a new cluster. See the
-  [shared state guide](shared-state-guide.md#operations).
-
-### View checkpoint retention
-
-Automatic deletion of `view-` checkpoints is on by default (`fenced`). SlateDB 0.18.1 deletes a
-checkpoint without a writer epoch check. A deposed leader can pass its own epoch check, and a new
-leader can take the writer before the deletion. The deletion can then remove a checkpoint that a
-member of the new leader pins.
-
-- Each kept checkpoint pins its SSTs, so object storage grows with the number of checkpoints.
-  `slatedb_etcd_shared_view_checkpoints` reports their number after each publication.
-- `--view-retention fenced` deletes old checkpoints that no member reported in the last 10
-  minutes. It checks the writer epoch before each deletion, and a new leader waits 10 seconds
-  for member reports first. The race above remains. A member that loses its checkpoint rebuilds
-  its state from a newer checkpoint, and no read returns wrong data. #81 tracks the exact fix.
-- With `--view-retention off`, every checkpoint pins its SSTs. In #188, the bucket held 8.0 GiB
-  after 34 minutes, against 2.9 GiB with `fenced`.
-- Manual cleanup is safe with the whole cluster stopped. Keep the newest checkpoint and the
-  checkpoint of each member's Raft snapshot record, then delete older `view-` checkpoints with
-  the SlateDB admin API. Start the members again after the deletion.
-- Checkpoint expiry is future work. It needs recovery after an offline period longer than the
-  lifetime, and follower reads across missed renewals.
+  then checks that it still leads the same term. A fence while it still leads opens the writer
+  again.
+- Members need synchronized clocks, for example with NTP. The writer clock follows the local
+  clock and never goes below the stored writer time. A leader whose clock is behind writes at the
+  stored time, and its clock runs at half speed until the local clock passes it. `/status` shows
+  the lag at the writer open as `clock.behind_ms`. See [Clocks](shared-state.md#clocks).
 
 ## Environment
 
@@ -300,3 +262,5 @@ member of the new leader pins.
 For example, `RUST_LOG=slatedb_etcd=info,slatedb=warn` reduces storage log volume.
 `PROTOC` selects the build-time protobuf compiler; it is not a server option.
 Test-only environment variables appear in the [test guide](../tests/README.md).
+
+[read-replicas]: administration.md#read-replicas
