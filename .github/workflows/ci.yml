@@ -115,7 +115,7 @@ jobs:
           cp target/release/slatedb-etcd tmp/binaries/slatedb-etcd-fault
           scripts/cargo.sh build --locked --release
           cp target/release/slatedb-etcd tmp/binaries/slatedb-etcd
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: release-binaries
           path: tmp/binaries/
@@ -171,7 +171,7 @@ jobs:
       - name: Save DST report
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dst-report
           path: results/ci/*.json
@@ -183,11 +183,11 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.25.x'
           cache-dependency-path: tests/compat/go.sum
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: release-binaries
           path: target/release
@@ -213,13 +213,13 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.25.x'
           cache-dependency-path: |
             tests/compat/go.sum
             tests/downstream/go.sum
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: release-binaries
           path: target/release
@@ -236,7 +236,7 @@ jobs:
       - name: Save upstream compatibility report
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: upstream-compatibility-report
           path: results/ci/*.json
@@ -249,13 +249,13 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.25.x'
           cache-dependency-path: |
             tests/compat/go.sum
             tests/downstream/go.sum
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: release-binaries
           path: target/release
@@ -294,7 +294,7 @@ jobs:
           done
       - name: Save the upstream results
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: upstream-smoke
           path: results/ci/upstream-*
@@ -306,7 +306,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.25.x'
           cache-dependency-path: |
@@ -325,7 +325,7 @@ jobs:
             --output "$RUNNER_TEMP/lein.jar"
           echo "7d31ae23ae769e927438b0cd55d15a93e7dabab09fd4fc15877979161e108774  $RUNNER_TEMP/lein.jar" | sha256sum --check
           echo "LEIN_JAR=$RUNNER_TEMP/lein.jar" >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: release-binaries
           path: target/release
@@ -391,7 +391,7 @@ jobs:
         if: always()
         # Full reports also remain in the job logs if artifact storage is unavailable.
         continue-on-error: true
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: validation-reports
           path: results/ci/*.json
@@ -483,7 +483,7 @@ jobs:
         with:
           path: tmp/performance-head
           key: performance-binaries-${{ github.sha }}-${{ hashFiles('rust-toolchain.toml') }}
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: performance-binaries
           path: tmp/performance/
@@ -500,11 +500,11 @@ jobs:
         group: [writes, throughput]
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.25.x'
           cache-dependency-path: tests/compat/go.sum
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: performance-binaries
           path: tmp/performance
@@ -550,7 +550,7 @@ jobs:
           done
       - name: Save write cost measurements
         if: matrix.group == 'writes'
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: linux-write-cost
           retention-days: 14
@@ -596,7 +596,7 @@ jobs:
           done
       - name: Save performance evidence
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: linux-performance-${{ matrix.group }}
           path: |
