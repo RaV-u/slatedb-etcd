@@ -98,6 +98,10 @@ Each commit needs a DCO sign-off trailer. Any author email is fine:
 git commit --signoff
 ```
 
+Your first pull request also needs the SlateDB Contributor License Agreement (CLA). The CLA
+assistant bot comments on the pull request with a link. Sign once, and the `license/cla` check
+passes for all SlateDB repositories. We cannot merge a pull request until this check passes.
+
 Merge commits and commits that GitHub creates, such as web squash merges, need no sign-off.
 A sign-off is not a cryptographic signature.
 Do not add another person's sign-off without their authorization.

@@ -20,6 +20,7 @@ by default. `--allow-remote` permits remote IPs and DNS names with separate mutu
 | `--restore-snapshot` | Restore a native backup into a new directory; conflicts with `--join`. |
 | `--strict-reconfig-check` | `true` by default. Requires an explicit `true` or `false` value. |
 | `--max-learners` | Most learners in the membership; 1 by default, as in etcd. |
+| `--replica` | Run as a learner that is never promoted: a [read replica][read-replicas]. |
 | `--enable-fault-controls` | Serve the `/debug` fault controls. Off by default; tests only. |
 
 Without a separate peer listener, the plaintext port also serves trusted diagnostic controls.
@@ -56,7 +57,13 @@ jwt,pub-key=/path/public.pem,priv-key=/path/private.pem,sign-method=RS256,ttl=30
 Auth starts disabled. Configure users and roles through the official Auth API before enabling it.
 All members must use the same JWT key pair and token settings.
 The default simple-token lifetime is 300 seconds. Auth changes invalidate existing tokens.
-Certificates are read at startup. Certificate reload is unsupported.
+Certificate and key files reload while the member runs, like etcd. Unlike etcd, the trusted CA files
+also reload. A new connection checks the files at most once per second and loads them again after a
+change. Open connections keep their identity. A file that does not load keeps the previous version
+and logs `cannot reload TLS files`; later checks retry it. New connections that start while a check
+runs use the previous files, so the first peer connection after a rotation can fail once and retry.
+Replace each file with a rename. To rotate the CA, first trust a bundle of the old and new CAs, then
+switch the identities, then drop the old CA.
 Keep client and peer trust roots separate. See [security](../SECURITY.md).
 
 ## Monitoring
@@ -74,6 +81,31 @@ fallback when that count is unavailable. Pin the process with `taskset` or set a
 reserve CPUs for other processes. Log I/O uses a separate thread. Embedded servers use the caller's
 runtime. More workers can increase task handoffs. Measure the target workload before changing this
 setting.
+
+## Raft timing
+
+| Flag | Meaning and default |
+| --- | --- |
+| `--heartbeat-interval` | Heartbeat interval in milliseconds, and the Raft tick; 100 by default. |
+| `--election-timeout` | Election timeout in milliseconds; 1000 by default. |
+
+The flags follow etcd: both are positive, the election timeout is at least five heartbeat
+intervals and at most 50 s, and the election timeout counts whole ticks, rounded down. Set the
+heartbeat near the round-trip time between members and the election timeout to about ten
+heartbeats.
+
+Give every member the same values. The lease extension of a new leader must cover a renewal that
+the old leader finished late, and each member derives both from its own flags. While members
+differ, as during a rolling change, a KeepAlive answered by a slow old leader with a longer
+election timeout can promise more TTL than a new leader grants.
+
+The minimum lease TTL is etcd's: 1.5 election timeouts counted in whole ticks (the half tick is
+dropped), times the heartbeat, then rounded up to whole seconds. It is never below two seconds;
+etcd grants one second when its minimum is one. Leases stored with a shorter TTL, for example
+under a shorter election timeout, renew for the minimum. A new leader extends each inherited
+lease by twice the election timeout, the longest randomized election timeout. The writer handoff
+aborts a transfer that Raft still holds after two election timeouts; see
+[shared state](shared-state.md). ReadIndex retries stay on the 100 ms member tick.
 
 ## Watch progress
 
@@ -97,23 +129,44 @@ For example, use `--watch-progress-notify-interval=200ms` for the upstream clien
 | `--log-read-bytes` | 16777216 | Budget for asynchronous log read results. |
 | `--log-term-bytes` | 1048576 | Budget for compressed term metadata. |
 | `--state-block-cache-bytes` | 67108864 | Weight budget for cached SST data blocks. |
-| `--state-meta-cache-bytes` | 67108864 | Budget for cached SST indexes, filters, and stats. |
+| `--state-meta-cache-bytes` | auto (see below) | Budget for SST indexes, filters, and stats. |
 | `--state-disk-cache-bytes` | 8589934592 | Local SST disk cache budget. Zero disables it. |
+| `--state-disk-cache-dir` | data directory | Directory that holds the disk cache in `sst-cache`. |
 
 The read budget must hold one maximum entry. An encoded entry cannot exceed 8 MiB.
-The two memory caches of the state add up to 128 MiB by default. Both budgets must be positive.
-Keep the metadata budget above total SST metadata. With 32-byte keys and 256-byte values,
-metadata is about 2% of live SST data.
+Both state cache budgets must be positive. The block cache is 64 MiB by default. The metadata
+budget defaults to 1/16 of the memory limit of the process, between 64 MiB and 4 GiB. The limit is
+the memory limit of the cgroup at the root of `/sys/fs/cgroup`, else the host memory. A container
+with its own cgroup namespace, the default for Docker and Kubernetes on cgroup v2, sees its own
+limit there. A limit set lower in the hierarchy, such as a systemd `MemoryMax` on the service or its
+slice, does not count; set `--state-meta-cache-bytes` there. The member logs the
+budget at start. The metadata cache fills as SSTs are read or written, so its
+memory grows with the data up to the budget. The metadata of an SST that compaction replaced stays
+until the cache evicts it, so a small database with many updates can also fill the budget. SST
+metadata is about 1.5-2% of SST data. A point read whose SST index is not cached reads the whole
+index, about 1 MB for a 64 MiB SST, so keep the budget above the metadata: about 1.5 GiB for 10M
+keys of 1 KiB. Set `--state-meta-cache-bytes` to bound it explicitly.
 
-The disk cache keeps SST parts in `sst-cache` under the data directory. The member writes each new
-SST to it, and reads that miss the memory caches use it before the object store. Without it, a
-random read of data larger than the block cache goes to the object store. On a 1M-key random-read
-benchmark against RustFS, the disk cache raised throughput from about 2k to 14k ops/s. A block cache
-that holds the read set raised it to about 27k ops/s.
+The disk cache keeps SST parts in `sst-cache` under the data directory, or under
+`--state-disk-cache-dir` when it is set. The leader writes each new L0 SST to it, but not compaction
+output, and reads that miss the memory caches use it before the object store and fill it. Without
+it, a random read of data larger than the block cache goes to the object store. On a 1M-key
+random-read benchmark against RustFS, the disk cache raised throughput from about 2k to 14k ops/s. A
+block cache that holds the read set raised it to about 27k ops/s.
 
-The budget is per member, on the volume of the data directory. Leave space for the Raft log
-beside it. The cache keeps at most 64 part files open. A budget of zero stops the caching, but
-it does not delete the files that are already in `sst-cache`.
+The budget is per member, on the volume of the cache directory. Leave space for the Raft log
+when both share a volume. The cache keeps at most 64 part files open. A budget of zero stops the
+caching, but it does not delete the files that are already in `sst-cache`.
+
+The cache writes each new L0 SST and each part that a read fills without syncing it, so the kernel
+writes it back in bursts. On a shared disk the Raft log syncs wait behind those bursts, which raises
+write tail latency, much as etcd recommends a dedicated disk for its WAL. `--state-disk-cache-dir`
+puts the cache on another disk or filesystem. Give each member its own directory. While its cache is
+enabled, a member locks the `sst-cache` directory and refuses to start when another member holds it,
+whatever path or link names it. The cache evicts any file under `sst-cache`, so keep the data
+directory and other files out of that tree. The cache is only a copy of the object store, so the
+directory can be empty or lost at a restart. Moving the cache does not delete the files in the old
+location.
 
 An automatic checkpoint truncates the Raft log through the base index of the member.
 It needs both `--snapshot-every` applied entries and `--snapshot-min-bytes` appended log bytes.
@@ -139,7 +192,7 @@ Native backups and `Maintenance.Snapshot` stream from a pinned checkpoint with b
 The image has no size limit, but each row has a 64 MiB limit. The overlay segments that backups
 keep after a base switch count against `--overlay-max-bytes`; see
 [administration](administration.md#maintenance-and-storage).
-A peer snapshot names a checkpoint of the shared database. It copies no data.
+A peer snapshot names a checkpoint of the shared database, not its contents.
 See [log pool accounting](architecture.md#bounded-log-pools) for admission and recovery rules.
 
 ## Automatic compaction
@@ -197,10 +250,10 @@ The writer clock follows these rules:
 - The leader opens the writer when it takes the lead. The open fences the old writer. The leader
   then checks that it still leads the same term. A fence while it still leads opens the writer
   again.
-- Members need synchronized clocks, for example with NTP. The writer clock is the later of the
-  stored writer time and the local clock. A leader whose clock is behind writes at the stored
-  time, and `/status` shows the lag at the writer open as `clock.behind_ms`. See
-  [Clocks](shared-state.md#clocks).
+- Members need synchronized clocks, for example with NTP. The writer clock follows the local
+  clock and never goes below the stored writer time. A leader whose clock is behind writes at the
+  stored time, and its clock runs at half speed until the local clock passes it. `/status` shows
+  the lag at the writer open as `clock.behind_ms`. See [Clocks](shared-state.md#clocks).
 
 ## Environment
 
@@ -208,3 +261,5 @@ The writer clock follows these rules:
 For example, `RUST_LOG=slatedb_etcd=info,slatedb=warn` reduces storage log volume.
 `PROTOC` selects the build-time protobuf compiler; it is not a server option.
 Test-only environment variables appear in the [test guide](../tests/README.md).
+
+[read-replicas]: administration.md#read-replicas

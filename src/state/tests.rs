@@ -648,6 +648,9 @@ fn slatedb_settings_bound_compaction_buffers() {
     assert_eq!(settings.flush_interval, None);
     assert_eq!(settings.max_unflushed_bytes, defaults.max_unflushed_bytes);
     assert_eq!(settings.l0_sst_size_bytes, defaults.l0_sst_size_bytes);
+    // L0 uploads must not wait for one slow compaction (#210).
+    assert!(settings.l0_max_ssts_per_key > defaults.l0_max_ssts_per_key);
+    assert_eq!(settings.l0_max_ssts, settings.l0_max_ssts_per_key);
     let worker = settings
         .compactor_options
         .as_ref()
@@ -658,6 +661,34 @@ fn slatedb_settings_bound_compaction_buffers() {
         worker.max_subcompactions >= 2,
         "a subcompaction overlaps one merge with its I/O"
     );
+    let gc = settings.garbage_collector_options.as_ref().unwrap();
+    let compacted = gc.compacted_options.unwrap();
+    assert_eq!(compacted.interval, Some(Duration::from_secs(60)));
+    assert_eq!(compacted.min_age, Duration::from_secs(60));
+    assert!(!compacted.dry_run);
+    // Only compacted SSTs change. Manifests and compaction records keep SlateDB's age limits.
+    let default_gc = defaults.garbage_collector_options.unwrap();
+    assert_eq!(
+        format!("{:?}", gc.manifest_options),
+        format!("{:?}", default_gc.manifest_options)
+    );
+    assert_eq!(
+        format!("{:?}", gc.compactions_options),
+        format!("{:?}", default_gc.compactions_options)
+    );
+    // A restore writer reads rows, so its compactions keep their inputs for SlateDB's default.
+    let compactor = settings.compactor_options.as_ref().unwrap();
+    let default_compactor = defaults.compactor_options.as_ref().unwrap();
+    assert_eq!(
+        compactor.checkpoint_lifetime,
+        default_compactor.checkpoint_lifetime
+    );
+    // The leader's writer never reads, so its compactions keep their inputs for 2 minutes.
+    let leader = leader_writer_settings();
+    leader.validate().unwrap();
+    let lifetime = leader.compactor_options.unwrap().checkpoint_lifetime;
+    assert_eq!(lifetime, Duration::from_secs(120));
+    assert!(lifetime > compacted.min_age);
 }
 
 /// Return the stored `(index, term)` apply position, or `None` when the row is missing.

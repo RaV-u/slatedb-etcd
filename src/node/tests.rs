@@ -11,9 +11,12 @@ pub(super) fn options(dir: &std::path::Path) -> NodeOptions {
         overlay_max_bytes: 1 << 30,
         view_retention: Default::default(),
         restore: None,
+        state_disk_cache_dir: None,
+        raft_timing: RaftTiming::default(),
         object_store: crate::object::Config::Test(crate::object::test_store(dir), "root".into()),
         strict_reconfiguration: false,
         max_learners: crate::cluster::DEFAULT_MAX_LEARNERS,
+        replica: false,
         join: false,
         quota_bytes: 0,
         quota_warning_fraction: 0.0,
@@ -759,6 +762,147 @@ async fn a_slow_log_write_does_not_stop_leader_heartbeats() {
     assert!(later.await.unwrap().is_ok());
 }
 
+#[tokio::test]
+async fn a_leader_whose_log_write_stalls_steps_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = leader_node(dir.path()).await;
+    let (sender, mut messages) = mpsc::channel(1024);
+    node.links.connect(2, sender);
+    let (tx, _reply) = oneshot::channel();
+    node.propose(
+        RaftCommand::Lease {
+            origin: 1,
+            id: "stalled-write".into(),
+            lease: LeaseCommand::List,
+        },
+        tx,
+    )
+    .unwrap();
+    node.drive_ready().await.unwrap();
+    assert!(node.log.busy());
+    assert!(tick_leader(&mut node, &mut messages).await);
+    let limit = node.stall_limit();
+    assert_eq!(limit, log::STALL);
+    node.log.backdate(limit / 2);
+    assert!(tick_leader(&mut node, &mut messages).await);
+    assert_eq!(node.raw.raft.state, StateRole::Leader);
+    // Peer 2 keeps answering, but the stalled leader steps down in its term and sends no more
+    // heartbeats.
+    let term = node.raw.raft.term;
+    node.log.backdate(limit / 2);
+    node.tick_raft().unwrap();
+    assert_eq!(node.raw.raft.state, StateRole::Follower);
+    assert_eq!(node.raw.raft.term, term);
+    node.drive_ready().await.unwrap();
+    while let Ok(message) = messages.try_recv() {
+        assert_ne!(message.get_msg_type(), MessageType::MsgHeartbeat);
+    }
+}
+
+#[tokio::test]
+async fn a_stall_shorter_than_a_long_election_timeout_keeps_the_leader() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = leader_node_with(dir.path(), |config| {
+        config.raft_timing = RaftTiming::new(1000, 20_000).unwrap();
+    })
+    .await;
+    let (sender, mut messages) = mpsc::channel(1024);
+    node.links.connect(2, sender);
+    let (tx, _reply) = oneshot::channel();
+    node.propose(
+        RaftCommand::Lease {
+            origin: 1,
+            id: "slow-write".into(),
+            lease: LeaseCommand::List,
+        },
+        tx,
+    )
+    .unwrap();
+    node.drive_ready().await.unwrap();
+    // The election timeout alone would keep this leader through an 11 s write.
+    node.log.backdate(std::time::Duration::from_secs(11));
+    assert!(tick_leader(&mut node, &mut messages).await);
+    assert_eq!(node.raw.raft.state, StateRole::Leader);
+}
+
+#[tokio::test]
+async fn a_lone_voter_campaigns_only_on_a_durable_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = RaftStorage::open(&dir.path().join("raft"), 1, "worker-test", vec![1]).unwrap();
+    let hard_state = HardState {
+        term: 1,
+        vote: 1,
+        commit: 1,
+    };
+    let entry = Entry {
+        index: 1,
+        term: 1,
+        ..Default::default()
+    };
+    store.persist(&[entry], Some(&hard_state), None).unwrap();
+    drop(store);
+    let mut config = options(dir.path());
+    config.peers.retain(|id, _| *id == 1);
+    let (events, _) = mpsc::channel(256);
+    let mut node = Node::open_with_transport(config, events, Some(BTreeMap::new()))
+        .await
+        .unwrap();
+    node.raw.campaign().unwrap();
+    node.drive_ready().await.unwrap();
+    node.drain_log().await.unwrap();
+    assert_eq!(node.raw.raft.state, StateRole::Leader);
+    let (tx, reply) = oneshot::channel();
+    node.propose(
+        RaftCommand::Lease {
+            origin: 1,
+            id: "stalled-write".into(),
+            lease: LeaseCommand::List,
+        },
+        tx,
+    )
+    .unwrap();
+    node.drive_ready().await.unwrap();
+    assert!(node.log.busy());
+    // Stepping down would make it elect itself before the write ends, which raft-rs forbids.
+    node.log.backdate(log::STALL);
+    for _ in 0..2 * node.raw.raft.election_timeout() {
+        node.tick_raft().unwrap();
+        node.drive_ready().await.unwrap();
+    }
+    assert_eq!(node.raw.raft.state, StateRole::Leader);
+    node.drain_log().await.unwrap();
+    node.drain_apply().await.unwrap();
+    assert!(reply.await.unwrap().is_ok());
+    // A lone voter that is not leader, as after a step-down and the removal of the other
+    // voters, waits for its write before it campaigns.
+    let (tx, _reply) = oneshot::channel();
+    node.propose(
+        RaftCommand::Lease {
+            origin: 1,
+            id: "write-before-step-down".into(),
+            lease: LeaseCommand::List,
+        },
+        tx,
+    )
+    .unwrap();
+    node.drive_ready().await.unwrap();
+    assert!(node.log.busy());
+    let term = node.raw.raft.term;
+    node.raw.raft.become_follower(term, raft::INVALID_ID);
+    for _ in 0..2 * node.raw.raft.election_timeout() {
+        node.tick_raft().unwrap();
+        node.drive_ready().await.unwrap();
+    }
+    assert_eq!(node.raw.raft.state, StateRole::Follower);
+    node.drain_log().await.unwrap();
+    for _ in 0..2 * node.raw.raft.election_timeout() {
+        node.tick_raft().unwrap();
+        node.drive_ready().await.unwrap();
+        node.drain_log().await.unwrap();
+    }
+    assert_eq!(node.raw.raft.state, StateRole::Leader);
+}
+
 /// Tick the leader with a heartbeat response from peer 2, and tell if a heartbeat went out.
 async fn tick_leader(node: &mut Node, messages: &mut mpsc::Receiver<Message>) -> bool {
     node.tick_raft().unwrap();
@@ -797,17 +941,60 @@ async fn ready_records_behind_a_slow_log_write_are_bounded() {
     assert!(node.log.busy());
     let readys = |node: &Node| node.log.readys();
     let mut ticks = 0;
-    while tick_leader(&mut node, &mut messages).await {
+    while readys(&node) < log::MAX_READYS {
+        assert!(
+            tick_leader(&mut node, &mut messages).await,
+            "no heartbeat at tick {ticks}"
+        );
         ticks += 1;
-        assert!(readys(&node) <= log::MAX_READYS);
     }
     // The write is one Ready, and each tick is one more.
     assert_eq!(ticks, log::MAX_READYS - 1);
-    for _ in 0..log::MAX_JOBS {
-        assert!(!tick_leader(&mut node, &mut messages).await);
+    // At the limit the owner takes no Ready, but the heartbeats still go out. Otherwise a slow
+    // disk would make the quorum check step the leader down.
+    for tick in 0..log::MAX_JOBS {
+        if tick == 1 {
+            // A probe already waits. The next one also holds this entry.
+            let (tx, _later) = oneshot::channel();
+            node.propose(
+                RaftCommand::Lease {
+                    origin: 1,
+                    id: "blocked-write".into(),
+                    lease: LeaseCommand::List,
+                },
+                tx,
+            )
+            .unwrap();
+        }
+        assert!(
+            tick_leader(&mut node, &mut messages).await,
+            "no heartbeat at the limit, tick {tick}"
+        );
         assert_eq!(readys(&node), log::MAX_READYS);
         assert!(node.raw.has_ready());
+        // Each heartbeat response queues the probe of peer 2 again. Only the last one waits,
+        // and it holds the entry proposed at the limit.
+        let appends: Vec<_> = node
+            .raw
+            .raft
+            .msgs
+            .iter()
+            .filter(|m| m.get_msg_type() == MessageType::MsgAppend)
+            .collect();
+        assert_eq!(appends.len(), 1);
+        let last = node.raw.raft.raft_log.last_index();
+        assert_eq!(appends[0].entries.last().map(|e| e.index), Some(last));
     }
+    // A heartbeat that cannot reach its peer reports it, although the owner takes no Ready.
+    let (sender, closed) = mpsc::channel(1);
+    drop(closed);
+    node.links.connect(2, sender);
+    node.tick_raft().unwrap();
+    node.drive_ready().await.unwrap();
+    assert!(node.links.take_failures().is_empty());
+    assert_eq!(readys(&node), log::MAX_READYS);
+    let (sender, mut messages) = mpsc::channel(1024);
+    node.links.connect(2, sender);
     assert_eq!(node.raw.raft.state, StateRole::Leader);
     let completed = node.log_worker.step().unwrap().unwrap();
     node.complete_log(completed).unwrap();
@@ -816,7 +1003,7 @@ async fn ready_records_behind_a_slow_log_write_are_bounded() {
 }
 
 #[tokio::test]
-async fn follower_responses_wait_for_their_write_and_count_as_queued_bytes() {
+async fn follower_responses_wait_for_their_write_but_heartbeat_responses_do_not() {
     let dir = tempfile::tempdir().unwrap();
     seed_log(dir.path(), 1);
     let (events, _) = mpsc::channel(256);
@@ -847,11 +1034,12 @@ async fn follower_responses_wait_for_their_write_and_count_as_queued_bytes() {
         });
         message
     };
+    let indexes = |found: Vec<Message>| found.iter().map(|m| m.index).collect::<Vec<_>>();
     let mut sent = |kind: MessageType| {
         let mut found = vec![];
         while let Ok(message) = messages.try_recv() {
             if message.get_msg_type() == kind {
-                found.push(message.index);
+                found.push(message);
             }
         }
         found
@@ -862,27 +1050,39 @@ async fn follower_responses_wait_for_their_write_and_count_as_queued_bytes() {
         node.drive_ready().await.unwrap();
     }
     assert_eq!(node.log.len(), 2);
-    // The responses wait with the write of entry 4 and count as its bytes.
+    // The forwarded reads wait with the write of entry 4 and count as its bytes.
     for _ in 0..=log::MAX_BYTES >> 20 {
-        let mut heartbeat = leader(MessageType::MsgHeartbeat);
-        heartbeat.context = vec![0; 1 << 20];
-        node.raw.step(heartbeat).unwrap();
+        node.raw.read_index(vec![0; 1 << 20]);
         node.drive_ready().await.unwrap();
     }
     assert_eq!(node.log.len(), 2);
     assert!(node.log.bytes() >= log::MAX_BYTES);
     assert!(node.raw.has_ready());
     assert!(sent(MessageType::MsgAppendResponse).is_empty());
+    // A heartbeat response acknowledges no entry, so it waits for neither the write nor room
+    // in the full queue.
+    let mut heartbeat = leader(MessageType::MsgHeartbeat);
+    heartbeat.context = b"read round".to_vec();
+    node.step_peer(heartbeat).unwrap();
+    node.drive_ready().await.unwrap();
+    let responses = sent(MessageType::MsgHeartbeatResponse);
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0].context, b"read round");
+    // A follower whose write is stalled cannot keep up, so it answers no more heartbeats.
+    node.log.backdate(log::STALL);
+    node.step_peer(leader(MessageType::MsgHeartbeat)).unwrap();
+    node.drive_ready().await.unwrap();
+    assert!(sent(MessageType::MsgHeartbeatResponse).is_empty());
     assert_eq!(node.raw.raft.raft_log.persisted, 1);
     // Each response waits for the write that makes its entries durable.
     let completed = node.log_worker.step().unwrap().unwrap();
     node.complete_log(completed).unwrap();
     assert_eq!(node.raw.raft.raft_log.persisted, 2);
-    assert_eq!(sent(MessageType::MsgAppendResponse), [2]);
+    assert_eq!(indexes(sent(MessageType::MsgAppendResponse)), [2]);
     let completed = node.log_worker.step().unwrap().unwrap();
     node.complete_log(completed).unwrap();
     assert_eq!(node.raw.raft.raft_log.persisted, 4);
-    assert_eq!(sent(MessageType::MsgAppendResponse), [3, 4]);
+    assert_eq!(indexes(sent(MessageType::MsgAppendResponse)), [3, 4]);
     node.drive_ready().await.unwrap();
     node.drain_log().await.unwrap();
     assert_eq!(node.log.len(), 0);
@@ -1665,7 +1865,11 @@ async fn recovery_replays_a_backlog_larger_than_the_pending_quota() {
 async fn read_index_retries_after_the_first_commit_in_a_new_term() {
     let dir = tempfile::tempdir().unwrap();
     let (events, _) = mpsc::channel(256);
-    let mut node = Node::open_with_transport(options(dir.path()), events, Some(BTreeMap::new()))
+    // A 3 s heartbeat: the retry runs on the 100 ms member tick, so it comes long before the
+    // 5 s read deadline.
+    let mut config = options(dir.path());
+    config.raft_timing = RaftTiming::new(3000, 15_000).unwrap();
+    let mut node = Node::open_with_transport(config, events, Some(BTreeMap::new()))
         .await
         .unwrap();
     node.raw.raft.become_candidate();
@@ -1694,8 +1898,8 @@ async fn read_index_retries_after_the_first_commit_in_a_new_term() {
     node.drain_apply().await.unwrap();
     assert!(node.raw.raft.commit_to_current_term());
     let syncs = node.raw.store().durable.sync_writes;
-    node.retry_reads();
-    node.retry_reads();
+    node.tick().unwrap();
+    node.tick().unwrap();
     confirm_read(&mut node, &id).await;
     node.drain_apply().await.unwrap();
     assert!(reply.await.unwrap().is_ok());
@@ -2196,6 +2400,25 @@ async fn an_expired_lease_is_not_renewed_before_its_expire_entry_applies() {
     assert_eq!(keep_alive(&mut node, 7).await.unwrap(), 0);
 }
 
+/// Above the overlay soft limit, client writes wait, but an expired lease is still proposed and
+/// applied. Its keys must not stay visible until a base switch frees the overlay.
+#[tokio::test]
+async fn a_lease_expires_while_the_overlay_holds_client_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = leader_node(dir.path()).await;
+    grant_lease(&mut node, 7, 60).await;
+    let last = node.raw.raft.raft_log.last_index();
+    let (base, checkpoint, _) = node.state.view;
+    node.state.view = (base, checkpoint, node.options.overlay_max_bytes + 1);
+    assert!(node.clients_backlogged());
+    node.lease_clock
+        .set_deadline(7, Instant::now() - Duration::from_millis(1));
+    node.expire_leases().unwrap();
+    assert_eq!(node.raw.raft.raft_log.last_index(), last + 1);
+    commit_with_peer(&mut node).await;
+    assert!(!node.state.leases.contains_key(&7));
+}
+
 #[tokio::test]
 async fn leader_change_cancels_renewals_and_restores_the_full_ttl() {
     let dir = tempfile::tempdir().unwrap();
@@ -2239,6 +2462,97 @@ async fn leader_change_cancels_renewals_and_restores_the_full_ttl() {
         .deadline(8)
         .saturating_duration_since(Instant::now());
     assert!(remaining <= Duration::from_secs(60), "{remaining:?}");
+}
+
+/// With a 500 ms heartbeat and a 5 s election timeout, a grant gets etcd's minimum TTL of
+/// 1.5 election timeouts, a shorter stored lease renews for that minimum, and a new leader
+/// extends inherited deadlines by the longest randomized election timeout of that timing.
+#[tokio::test]
+async fn lease_timing_follows_a_slow_raft_timing() {
+    let dir = tempfile::tempdir().unwrap();
+    let timing = RaftTiming::new(500, 5000).unwrap();
+    let mut node = leader_node_with(dir.path(), |options| options.raft_timing = timing).await;
+    assert_eq!(node.raw.raft.election_timeout(), 10);
+    assert_eq!(node.promote_extend(), Duration::from_secs(10));
+
+    for (id, ttl, granted) in [(7, 1, 8), (8, -5, 8), (9, 8, 8), (10, 60, 60)] {
+        let (tx, reply) = oneshot::channel();
+        node.handle(
+            Event::Lease(LeaseCommand::Grant { id, ttl }, tx),
+            &mut vec![],
+        )
+        .await
+        .unwrap();
+        commit_with_peer(&mut node).await;
+        let value = reply.await.unwrap().unwrap();
+        let outcome: crate::mvcc::Outcome<LeaseReply> = serde_json::from_value(value).unwrap();
+        match outcome.result.unwrap() {
+            LeaseReply::Grant(response) => assert_eq!(response.ttl, granted, "lease {id}"),
+            _ => panic!("expected a Grant reply"),
+        }
+        assert_eq!(node.state.leases[&id].ttl, granted);
+    }
+    // A lease stored with two seconds, as a member with the default timing grants it, renews
+    // for the minimum of this timing.
+    grant_lease(&mut node, 11, 2).await;
+    assert_eq!(node.state.leases[&11].ttl, 2);
+    assert_eq!(keep_alive(&mut node, 11).await.unwrap(), 8);
+    let remaining = node
+        .lease_clock
+        .deadline(11)
+        .saturating_duration_since(Instant::now());
+    assert!(remaining > Duration::from_secs(7), "{remaining:?}");
+    // With Auth, KeepAlive goes through the log; its reply and TimeToLive report the minimum.
+    let logged = |lease| RaftCommand::Lease {
+        origin: 1,
+        id: uuid::Uuid::new_v4().to_string(),
+        lease,
+    };
+    for lease in [
+        LeaseCommand::KeepAlive { id: 11 },
+        LeaseCommand::TimeToLive {
+            id: 11,
+            keys: false,
+        },
+    ] {
+        let (tx, reply) = oneshot::channel();
+        node.propose(logged(lease), tx).unwrap();
+        commit_with_peer(&mut node).await;
+        let value = reply.await.unwrap().unwrap();
+        let outcome: crate::mvcc::Outcome<LeaseReply> = serde_json::from_value(value).unwrap();
+        match outcome.result.unwrap() {
+            LeaseReply::KeepAlive(response) => assert_eq!(response.ttl, 8),
+            LeaseReply::TimeToLive(response) => {
+                assert_eq!(response.granted_ttl, 8);
+                assert!((7..=8).contains(&response.ttl), "{}", response.ttl);
+            }
+            _ => panic!("unexpected reply"),
+        }
+    }
+    assert_eq!(node.state.leases[&11].ttl, 2, "the stored record stays");
+
+    // A new leader of this timing grants the full TTL plus 10 s, and at least the minimum.
+    let term = node.raw.raft.term;
+    node.raw.raft.become_follower(term + 1, 2);
+    node.raw.raft.become_candidate();
+    node.raw.raft.become_leader();
+    node.sync_lease_deadlines();
+    let remaining = node
+        .lease_clock
+        .deadline(7)
+        .saturating_duration_since(Instant::now());
+    assert!(
+        remaining > Duration::from_secs(8 + 10 - 1) && remaining <= Duration::from_secs(18),
+        "{remaining:?}"
+    );
+    let remaining = node
+        .lease_clock
+        .deadline(11)
+        .saturating_duration_since(Instant::now());
+    assert!(
+        remaining > Duration::from_secs(8 + 10 - 1) && remaining <= Duration::from_secs(18),
+        "{remaining:?}"
+    );
 }
 
 #[tokio::test]
@@ -2624,4 +2938,38 @@ async fn an_equal_index_snapshot_clears_the_request_and_keeps_the_log() {
     }
     assert_eq!(node.raw.raft.raft_log.last_index(), 21);
     assert_eq!(node.state.applied, 21);
+}
+
+/// The HTTP health checks read the node's published state at once, also while apply is busy.
+/// A member without its own membership row, as a joining member before its first snapshot,
+/// reports itself as a learner.
+#[tokio::test]
+async fn health_view_answers_from_published_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = leader_node(dir.path()).await;
+    let view = health(&mut node).await;
+    assert_eq!(view.leader, node.options.id);
+    assert!(!view.learner);
+    assert!(view.alarms.is_empty());
+
+    node.state.alarms = vec![1];
+    assert_eq!(health(&mut node).await.alarms, vec![1]);
+
+    let mut members = (*node.state.members).clone();
+    members
+        .members
+        .get_mut(&node.options.id)
+        .unwrap()
+        .is_learner = true;
+    node.state.members = std::sync::Arc::new(members.clone());
+    assert!(health(&mut node).await.learner);
+    members.members.remove(&node.options.id);
+    node.state.members = std::sync::Arc::new(members);
+    assert!(health(&mut node).await.learner);
+}
+
+async fn health(node: &mut Node) -> HealthView {
+    let (tx, mut rx) = oneshot::channel();
+    node.handle(Event::Health(tx), &mut vec![]).await.unwrap();
+    rx.try_recv().expect("answered without the apply worker")
 }

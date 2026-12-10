@@ -170,8 +170,10 @@ not store commands.
 
 **Memory limit.** `--overlay-max-bytes`, default 1 GiB, limits the key and value bytes of the
 segments that the overlay holds. The leader checks it only when it admits a new proposal. Over the
-limit, the leader rejects new client proposals with the existing retryable admission error.
-`ViewCheckpoint` proposals are exempt. Apply of committed entries does not wait for this limit. A
+limit, new client writes wait before proposal in the write queue. A write that waits 5 s fails with
+`ResourceExhausted` "etcdserver: too many requests", and a write that does not fit in the queue
+fails with it at once. Membership changes fail at once. `ViewCheckpoint` proposals and lease expiry
+are exempt. Apply of committed entries does not wait for this limit. A
 wait there could block the very entry that frees the memory. Only the hard limit below pauses
 apply.
 
@@ -702,13 +704,23 @@ these places:
 So a leader with a fast clock wrote ticks and SST IDs in the future. Each later leader with a
 correct clock was behind them, and SlateDB refused its writes.
 
-**Rule.** The writer clock of a leader is `max(last, local clock)`, in `node/shared/clock.rs`.
-`last` starts at the floor of the stored state: the latest of `last_l0_clock_tick`, the time of
-the newest L0 SST ID, and the time of the newest compaction job ID. The writer reads the floor
-before its open and raises `last` to the floor of the opened manifest after it. So the clock
-never goes back, and each SlateDB check passes: each one refuses only a time below a stored
-one. A leader whose clock is behind writes at once. Its clock stands still at `last` until the
-local clock passes it. `/status` shows the lag at the writer open as `clock.behind_ms`.
+**Rule.** Each member keeps a writer time in `node/shared/clock.rs`. It follows the local clock
+and never goes back. Before each writer open it rises to the floor of the stored state: the
+latest of `last_l0_clock_tick`, the time of the newest L0 SST ID, and the time of the newest
+compaction job ID. After the open it rises to the floor of the opened manifest. So each SlateDB
+check passes: each one refuses only a time below a stored one. A leader whose clock is behind
+writes at once. While the local clock is behind, the writer time moves at half the speed of the
+monotonic clock, and once the local clock passes it, it follows the local clock again. `/status`
+shows the lag at the writer open as `clock.behind_ms`.
+
+The writer time does not stand still, because SlateDB measures timeouts with it. The compactor
+takes back a running job when its worker's last heartbeat is older than 30 s at this clock
+(`compactor.rs:829`). A fast leader that dies during a compaction leaves a heartbeat in the
+future. With a clock that stood still, the next leader waited for its local clock to pass that
+heartbeat. Meanwhile the job kept its L0 slot, L0 filled up, and writes stopped (issue #299). The
+writer time lives in the member's `Clock`, not in one writer `Db`. A writer that reopens, for
+example after a stalled flush, goes on from the time of the last one and does not start again at
+the floor.
 
 Three writers can still add a job record after the floor read: the compactor of the old writer,
 which only the new compactor fences, the new compactor, and a Defragment that a submission
@@ -718,16 +730,20 @@ next ID and closes the `Db`. The writer recognises that refusal and opens again 
 same term, above the job. This costs one reopen and no fault. After three such reopens in a row
 without a publication, the next refusal is a clock fault.
 
-**Cost.** Nothing stops a leader with a fast clock from moving the stored time ahead. It stays
-ahead until real time passes it. Until then, SlateDB's age limits are short by that amount: the
-5-minute grace of old manifests and compaction records, the 15-minute lifetime of compactor
-checkpoints that protect input SSTs, and the 10-minute lifetime of reader checkpoints. `view-`
-checkpoints have no lifetime, so follower reads keep their data. A manifest read retries when GC
-deletes the listed object. The test `node::shared::fault::clock_skew_tests` makes a member one
-hour and two minutes fast while a compaction runs. A follower read holds at an SST read. The
-fast writer's GC removes a checkpoint that is live in real time, and a member with a correct
-clock leads again. No acknowledged write is lost, the read returns the exact rows, and writes
-resume. Members need synchronized clocks, for example with NTP.
+**Cost.** Nothing stops a leader with a fast clock from moving the stored time ahead. It stays ahead
+for twice the lead, because the writer time moves at half speed while it is ahead. While it is
+ahead, each limit that SlateDB times on the writer clock takes twice as long: the 30 s heartbeat
+timeout takes 60 s, and the lifetimes and grace periods below age at half speed. That is the safe
+direction. Until the lead ends, SlateDB's age limits are also short by the remaining lead: the
+5-minute grace of old manifests and compaction records, the lifetime of compactor checkpoints that
+protect input SSTs (2 minutes on a leader, 15 on a restore writer), and the 10-minute lifetime of
+reader checkpoints. `view-` checkpoints have no lifetime, so follower reads keep their data. A
+manifest read retries when GC deletes the listed object. The test
+`node::shared::fault::clock_skew_tests` makes a member one hour and two minutes fast while a
+compaction runs. A follower read holds at an SST read. The fast writer's GC removes a checkpoint
+that is live in real time, and a member with a correct clock leads again. No acknowledged write is
+lost, the read returns the exact rows, and writes resume. Members need synchronized clocks, for
+example with NTP.
 
 Each gate belongs to the term of its open. When the member stands down or a new term starts, the
 gate stays at `last`, and no batch goes on. So a flush or a compaction that a stopped writer
@@ -779,10 +795,10 @@ The [operator guide](shared-state-guide.md#operations) lists the behavior of eac
 | --- | --- |
 | Leader crashes with unflushed batches | The new leader materializes them from its overlay |
 | Old leader is partitioned | It cannot commit L0 changes. Its uploads are orphans |
-| S3 is slow or down | New proposals fail at the soft limit. Apply pauses at the hard limit |
+| S3 is slow or down | New writes wait up to 5 s at the soft limit. Apply pauses at the hard limit |
 | The leader's own path to S3 fails | Leadership moves once to a healthy voter, which publishes |
 | Writes fail for all members | The writer retries with a capped backoff. Reads continue |
-| Writes fail for a long time | Proposals fail at the soft limit. Apply pauses at the hard limit |
+| Writes fail for a long time | Writes time out at the soft limit. Apply pauses at the hard limit |
 | The writer finds data that it cannot use | The writer halts, and leadership moves once |
 | A client read meets a storage error | Only that request fails. See [Read faults](#read-faults) |
 | A client read meets a transient error | The request fails with `Unavailable` |
@@ -871,8 +887,9 @@ stop until apply passes those entries, and the entries apply on the committed pa
 A Watch page that fails for a transient or missing object runs again on a new view. Each
 watcher resumes at its own next revision, so no revision is lost. The first retry runs at once,
 and later retries in a row wait from 100 ms up to 5 s. A corrupt page ends the stream with
-`DataLoss`. The stream reads one catch-up page at a time between its other work. So a Cancel, a
-closed client, or a closed request stream still ends the work while the store fails.
+`DataLoss`. The stream reads one catch-up page at a time between its other work. So a Cancel
+or a closed client still ends the work while the store fails. A client that only closes its
+request side keeps the watch, and gets its events once the store recovers.
 
 A progress request follows etcd in one case: a watcher of the stream that asked for a start
 revision above the current revision drops it, with no reply. A watcher with no start revision
@@ -890,8 +907,23 @@ Cancel takes effect and gets its reply at once, and it can end a waiting create 
 That create then gets only the Canceled reply. etcd sends Created first, so a client that picks
 its own watch IDs must not wait for Created after it cancels a create. The Go client lets the
 server pick IDs. A Cancel that ends a waiting create also folds the progress requests on its two
-sides. Progress requests next to each other in the queue fold into one. At most 64 creates wait. One
-more ends the stream with `Unavailable`, and the client resumes its watches on a new stream.
+sides. Progress requests next to each other in the queue fold into one.
+
+Each create also waits for an apply barrier, so it observes every Put that the member answered
+before it. The stream keeps reading requests during the barrier: creates and progress requests
+that come meanwhile queue behind it, and the creates at the front of the queue share the next
+barrier. A Cancel of the last create of a barrier ends that barrier. After the client closes its
+side, the stream answers the requests that it read and keeps serving its watches, feed events
+and storage catch-up alike, as etcd does, until the client stops reading. At most 16,384
+creates, or 4 MiB of create requests, wait in a barrier or in the queue. One more ends the
+stream with `Unavailable`, and the client resumes its watches on a new stream.
+
+A reader task takes each stream's requests as they arrive, up to 1 MiB ahead of the stream, so
+they do not wait in the HTTP/2 buffers. HTTP/2 connections use a 16 MiB window. The h2 library
+closes a connection whose unread small DATA frames cost more than half of that window, about
+38,000 tiny frames; the reader keeps far fewer unread. A client that floods more small frames
+than that while the server cannot read, for example on many streams of one connection at once,
+can still lose the connection; etcd has no such limit.
 
 ### Writer faults
 
@@ -899,7 +931,14 @@ The leader classifies each writer error. The outer SlateDB error kind decides.
 
 - **Fence or lost manifest race:** the writer opens again at once.
 - **Storage fault:** SlateDB `Unavailable`, or an object store error from a call outside SlateDB.
-  The writer opens again after 1 s. The wait doubles up to 30 s.
+  The writer opens again after 1 s. The wait doubles up to 5 s. Before the fault, the writer
+  retried each failed store call of SlateDB 30 times, with waits from 100 ms up to 1 s plus
+  jitter. A short outage thus causes no fault in SlateDB. The reads of the bootstrap marker and
+  claim go to the store directly and get only the two retries of the S3 client. The memtables
+  and uploads of the writer stay, and it flushes them when the store recovers. The step
+  watchdog below is a separate limit: due work with no progress for 30 s is a fault, also while
+  the call retries. The publisher retries the reads of a checkpoint that it created under the
+  same watchdog. Other readers retry each store call three times, so a base read fails soon.
 - **Data fault:** any other SlateDB kind, also a `Data` error with a missing object below it. A
   stored object of the shared state that does not decode is a data fault too: an applied row, a
   bootstrap claim, or a bootstrap marker. Each later leader can meet it. The writer halts, and
@@ -980,7 +1019,9 @@ snapshot above the held entry. See [Read faults](#read-faults).
   memtable, plus any upload backlog.
 - **Leader memory:** the leader holds the overlay and the `Db` memtable. `Bytes` sharing removes
   most of the value copy. This must be measured before release.
-- **Snapshot install:** no data copy. It reads the live rows to rebuild the key index.
+- **Snapshot install:** the snapshot names a checkpoint, not the database. The member reads every
+  live row from S3 to rebuild the key index. With the default 8 GiB SST disk cache, those reads
+  can fill the cache with most of the state.
 - **Follower S3 reads:** each member reads the indexes, filters, and current-row blocks of each
   new L0 SST once, at its base switch. This adds few GET requests but about the current-row
   bytes of all writes.
@@ -1023,7 +1064,11 @@ snapshot above the held entry. See [Read faults](#read-faults).
   election. Also restart three voters after the first checkpoint with no membership change.
 - **Idle and leaderless runs:** stop writes, or stop all voters, for longer than every retention
   window. Then restart members and add a learner.
-- **Clocks:** skew host clocks in DST. Check that the writer clock never goes back, and GC.
+- **Clocks:** `shared_store_schedules_with_skewed_clocks` skews the wall clocks of the members
+  in DST: up to one hour ahead and behind, with steps forward and back during a term. SlateDB
+  refuses no writer time, the stored writer time never goes back, and the schedule takes the
+  same steps as with correct clocks. GC runs at the clock of the open writer. Not covered in
+  DST: the term of a gate and the half speed of the writer time. `clock_tests` covers both.
 - **Invariants in DST:** each member's view at `S` equals a reference state at `S`, and HashKV
   agrees on all members. No read returns a value that the reference does not hold.
 - **Integration:** three members on RustFS or MinIO. Run the linearizability checks during kill,

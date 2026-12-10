@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::api::{router, ApiState};
-use crate::grpc::app::{App, Listener};
+use crate::grpc::app::{App, HostGrpc, Listener};
 use crate::node::{Event, LogMemory, Node, NodeOptions};
 use crate::proto::etcdserverpb::{request_op, RangeRequest, RequestOp};
 
@@ -26,6 +26,71 @@ pub const DEFAULT_OVERLAY_MAX_BYTES: u64 = 1 << 30;
 
 /// The default quota usage fraction for the early warning.
 pub const DEFAULT_QUOTA_WARNING_FRACTION: f64 = 0.8;
+
+/// gRPC services and HTTP routes of the host on the client listener, next to the etcd services.
+///
+/// The built-in gRPC services and HTTP paths keep precedence. `Server::start` rejects a gRPC
+/// service with the name of a built-in service, or a name that is added twice. A host HTTP
+/// route on a built-in path is never reached. A request that matches no route gets the usual
+/// reply. The host services see no etcd authentication and record no etcd RPC metrics.
+#[derive(Clone, Default)]
+pub struct HostServices {
+    names: Vec<&'static str>,
+    grpc: tonic::service::Routes,
+    http: Option<axum::Router>,
+}
+
+impl HostServices {
+    /// Serve a tonic service, such as a generated `FooServer`, at `/<NAME>/<method>`.
+    pub fn add_grpc_service<S>(mut self, service: S) -> Self
+    where
+        S: tower::Service<axum::http::Request<tonic::body::Body>, Error = std::convert::Infallible>
+            + tonic::server::NamedService
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+        S::Response: axum::response::IntoResponse,
+        S::Future: Send + 'static,
+    {
+        // An axum route conflict panics. `validate` reports the duplicate name instead.
+        if !self.names.contains(&S::NAME) {
+            self.grpc = self.grpc.add_service(service);
+        }
+        self.names.push(S::NAME);
+        self
+    }
+
+    /// Serve the routes of `router` after the built-in HTTP paths.
+    pub fn merge_http(mut self, router: axum::Router) -> Self {
+        self.http = Some(match self.http.take() {
+            Some(http) => http.merge(router),
+            None => router,
+        });
+        self
+    }
+
+    fn validate(&self) -> Result<()> {
+        for (index, name) in self.names.iter().enumerate() {
+            ensure!(
+                !crate::grpc::app::is_builtin(name),
+                "the host gRPC service {name} has the name of a built-in service"
+            );
+            ensure!(
+                !self.names[..index].contains(name),
+                "the host gRPC service {name} is added twice"
+            );
+        }
+        Ok(())
+    }
+
+    fn grpc(&self) -> Option<HostGrpc> {
+        (!self.names.is_empty()).then(|| HostGrpc {
+            names: self.names.clone(),
+            router: self.grpc.clone().prepare().into_axum_router(),
+        })
+    }
+}
 
 /// Configuration for one member. Preserve its ID, cluster ID, and directory across restarts.
 #[derive(Clone)]
@@ -54,6 +119,9 @@ pub struct ServerConfig {
     pub log_memory: LogMemory,
     /// Weight budgets for cached SST blocks and SST metadata.
     pub state_cache: crate::state::StateCache,
+    /// The directory that holds the SST disk cache in its `sst-cache` subdirectory. `None` uses
+    /// the data directory. Another filesystem keeps cache writeback away from the Raft log.
+    pub state_disk_cache_dir: Option<PathBuf>,
     /// Zero selects the default 2 GiB quota. A negative value disables the quota.
     pub quota_bytes: i64,
     /// Quota usage fraction that raises the early warning. Zero disables the warning.
@@ -65,22 +133,35 @@ pub struct ServerConfig {
     pub strict_reconfiguration: bool,
     /// The most learners that a member add can leave. The leader's value applies.
     pub max_learners: u32,
+    /// A read replica: this member refuses the write probe before a promotion, and stops if it is
+    /// a voter. See `--replica`.
+    pub replica: bool,
     pub join: bool,
     pub restore_snapshot: Option<PathBuf>,
     /// Shared mode: flush and publish a checkpoint when the oldest unflushed write is this old.
     pub view_max_age: Duration,
     /// Shared mode: a read fails with a retryable error when its view is older than this.
     pub view_pin_max: Duration,
-    /// Shared mode: the leader rejects client proposals above this overlay size, and apply
-    /// waits above twice this size.
+    /// Shared mode: new client writes wait above this overlay size, up to the request
+    /// timeout, and apply waits above twice this size.
     pub overlay_max_bytes: u64,
     /// Shared mode: whether the leader deletes old view checkpoints. `Fenced` by default.
     pub view_retention: crate::state::ViewRetention,
     /// Serve the `/debug` fault controls (partition, delays, log faults). Off by default.
     pub fault_controls: bool,
+    /// etcd's `--heartbeat-interval` and `--election-timeout`. 100 ms and 1 s by default.
+    pub raft_timing: crate::node::RaftTiming,
+    /// The gRPC services and HTTP routes of the host on the client listener. None by default.
+    pub host_services: HostServices,
     /// Tests: the wall clock of the shared writer.
     #[cfg(test)]
     pub(crate) now_ms: Option<crate::node::Millis>,
+    /// Tests: the shared writer compacts only the jobs that a test submits.
+    #[cfg(test)]
+    pub(crate) manual_compaction: bool,
+    /// Tests: the retries of each store call of the shared writer. See `Source::writer_retries`.
+    #[cfg(test)]
+    pub(crate) writer_retries: Option<u32>,
 }
 
 /// A free local port for a test member. A port 0 listener returns its port to the pool, and a
@@ -128,12 +209,14 @@ impl ServerConfig {
             log_file_bytes: crate::storage::DEFAULT_LOG_FILE_BYTES,
             log_memory: LogMemory::default(),
             state_cache: crate::state::StateCache::default(),
+            state_disk_cache_dir: None,
             quota_bytes: 0,
             quota_warning_fraction: DEFAULT_QUOTA_WARNING_FRACTION,
             auto_compaction: None,
             auth_token: "simple".into(),
             strict_reconfiguration: true,
             max_learners: crate::cluster::DEFAULT_MAX_LEARNERS,
+            replica: false,
             join: false,
             restore_snapshot: None,
             view_max_age: DEFAULT_VIEW_MAX_AGE,
@@ -141,8 +224,14 @@ impl ServerConfig {
             overlay_max_bytes: DEFAULT_OVERLAY_MAX_BYTES,
             view_retention: crate::state::ViewRetention::Fenced,
             fault_controls: false,
+            raft_timing: crate::node::RaftTiming::default(),
+            host_services: HostServices::default(),
             #[cfg(test)]
             now_ms: None,
+            #[cfg(test)]
+            manual_compaction: false,
+            #[cfg(test)]
+            writer_retries: None,
         }
     }
 }
@@ -176,6 +265,7 @@ impl Server {
         let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
         config.log_memory.validate()?;
         config.state_cache.validate()?;
+        config.host_services.validate()?;
         ensure!(
             (0.0..=1.0).contains(&config.quota_warning_fraction),
             "the quota warning fraction must be from 0 to 1"
@@ -337,11 +427,13 @@ impl Server {
                 log_file_bytes: config.log_file_bytes,
                 log_memory: config.log_memory,
                 state_cache: config.state_cache,
+                state_disk_cache_dir: config.state_disk_cache_dir.clone(),
                 quota_bytes: config.quota_bytes,
                 quota_warning_fraction: config.quota_warning_fraction,
                 auto_compaction: config.auto_compaction,
                 strict_reconfiguration: config.strict_reconfiguration,
                 max_learners: config.max_learners,
+                replica: config.replica,
                 join: config.join,
                 object_store: config.object_store.clone(),
                 require_peer_tls: config.allow_remote,
@@ -351,6 +443,7 @@ impl Server {
                 view_retention: config.view_retention,
                 restore,
                 transport,
+                raft_timing: config.raft_timing,
             },
             events.clone(),
         )
@@ -361,6 +454,8 @@ impl Server {
             if let Some(now_ms) = &config.now_ms {
                 node.set_clock(now_ms.clone());
             }
+            node.set_manual_compaction(config.manual_compaction);
+            node.set_writer_retries(config.writer_retries);
             node
         };
         #[cfg(test)]
@@ -374,6 +469,7 @@ impl Server {
             )),
             shared: node.shared_source(),
             prober: node.write_prober(),
+            replica: config.replica,
             fault_controls: config.fault_controls,
         });
         // Peer gRPC has no RPC metrics; diagnostics paths never collide with gRPC services.
@@ -382,17 +478,34 @@ impl Server {
             Some(Listener::Peer),
             None,
             None,
+            None,
             diagnostics.clone(),
         );
-        let metrics_app = node.metrics.scrape_router(events.clone());
+        // Like etcd, both listeners serve metrics and health; only the client serves `/version`.
+        let health = crate::grpc::health_router(events.clone());
+        let metrics_app = node
+            .metrics
+            .scrape_router(events.clone())
+            .merge(health.clone());
         let (watch_meters, rpc) = node.metrics.rpc(config.metrics)?;
-        let scrape = node.metrics.scrape_router(events.clone());
+        let scrape = node
+            .metrics
+            .scrape_router(events.clone())
+            .merge(health)
+            .merge(crate::grpc::version_router());
+        // Host routes come after every built-in path, and before the default 404 reply.
+        let scrape = match config.host_services.http.clone() {
+            Some(http) => scrape.fallback_service(http),
+            None => scrape,
+        };
+        let host = config.host_services.grpc();
         let client_app = if peer_listener.is_some() {
             App::new(
                 servers,
                 Some(Listener::Client),
                 Some(watch_meters),
                 Some(rpc),
+                host,
                 scrape,
             )
         } else {
@@ -401,6 +514,7 @@ impl Server {
                 None,
                 Some(watch_meters),
                 Some(rpc),
+                host,
                 diagnostics.fallback_service(scrape),
             )
         };

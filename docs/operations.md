@@ -8,6 +8,10 @@ Read [compatibility limits](../COMPATIBILITY.md) before storing valuable data.
 ## Health and shutdown
 
 Use `etcdctl endpoint health` to check quorum and local apply progress.
+Like etcd, the client and `--listen-metrics-urls` listeners serve HTTP `/health`, `/livez`, and
+`/readyz` with etcd's bodies and query options (`exclude=NOSPACE`, `serializable=true`,
+`verbose`). Probes can use `/livez` for the process and `/readyz` for quorum reads. The client
+listener also serves `/version`.
 `etcdctl endpoint status --write-out=table` reports local identity, leader, sizes, and Raft
 progress.
 Status and serializable member queries can work without quorum; they do not prove write
@@ -64,9 +68,13 @@ Physical Compact also waits for the deletion batch to flush.
 Defragment rewrites active SSTs and waits for manifest publication.
 Neither operation guarantees immediate disk shrinkage. Checkpoints can retain old objects.
 SlateDB's garbage collector removes objects after their retention rules permit it.
-A SlateDB compaction keeps the SSTs that it replaces for 15 minutes, for reads that started
-before it. Garbage collection keeps SlateDB's default of a run every 10 minutes, so these SSTs
-leave the store 15-25 minutes after the compaction when nothing else references them.
+A compaction of the leader keeps the SSTs that it replaces for 2 minutes, for reads of the writer
+`Db` that started before it. The leader never reads its writer `Db`. A restore writer reads rows,
+so its compactions keep SlateDB's default of 15 minutes. Garbage collection runs every minute, so
+replaced SSTs usually leave the store 2-3 minutes after the compaction when nothing else
+references them. GC also keeps SSTs younger than one minute and SSTs created after the start of
+the oldest running compaction, so a long compaction can delay the deletion. Member reads do not
+depend on these ages: each read keeps its SSTs through a `view-` checkpoint.
 A `view-` checkpoint keeps them until retention or a manual cleanup deletes it.
 GC also keeps SSTs newer than the newest L0 SST. After a bulk load on an idle cluster, some
 replaced SSTs can stay until a later flush. A bulk load can hold 2-3 times the live data in the
@@ -76,6 +84,9 @@ Set `--auto-compaction-retention` when clients do not compact. Otherwise history
 NOSPACE. See [automatic compaction](configuration.md#automatic-compaction).
 Alert on `slatedb_etcd_quota_warning`. Then check which `slatedb_etcd_logical_size_bytes`
 kind grows. Compaction frees `history` and `watch_journal` bytes, not `current` bytes.
+
+Alert when `slatedb_etcd_shared_overlay_bytes` stays above half of `--overlay-max-bytes`. Client
+writes wait above the limit. Check the write rate, checkpoint progress, and object storage.
 
 Inspect alarms before retrying failed writes. A NOSPACE alarm rejects writes and lease grants.
 Deletion and compaction remain available for cleanup. Disarm the alarm after resolving the cause.

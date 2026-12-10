@@ -97,28 +97,37 @@ impl StateMachine {
         let result = self.auth.admin(credentials).and_then(|()| match command {
             Command::Alarm(request) => {
                 use alarm_request::AlarmAction;
-                let matches = |a: &AlarmMember| {
-                    (request.member_id == 0 || request.member_id == a.member_id)
-                        && (request.alarm == 0 || request.alarm == a.alarm)
-                };
-                let selected: Vec<_> = alarms.iter().filter(|a| matches(a)).cloned().collect();
-                match AlarmAction::try_from(request.action) {
-                    Ok(AlarmAction::Get) => (),
-                    Ok(AlarmAction::Activate) if request.alarm == 1 || request.alarm == 2 => {
-                        if selected.is_empty() {
-                            alarms.push(AlarmMember {
+                // etcd keys each alarm by its type and member. Get filters by type only, and
+                // AlarmType NONE selects all types. Activate and Deactivate act on the exact
+                // member and type; member ID 0 is a member ID like any other.
+                let exact =
+                    |a: &AlarmMember| a.member_id == request.member_id && a.alarm == request.alarm;
+                let response: Vec<AlarmMember> = match AlarmAction::try_from(request.action) {
+                    Ok(AlarmAction::Get) => alarms
+                        .iter()
+                        .filter(|a| request.alarm == 0 || a.alarm == request.alarm)
+                        .cloned()
+                        .collect(),
+                    // etcd ignores an activation without an alarm type.
+                    Ok(AlarmAction::Activate) if request.alarm == 0 => vec![],
+                    Ok(AlarmAction::Activate) => match alarms.iter().find(|a| exact(a)) {
+                        Some(existing) => vec![*existing],
+                        None => {
+                            let alarm = AlarmMember {
                                 member_id: request.member_id,
                                 alarm: request.alarm,
-                            });
+                            };
+                            alarms.push(alarm);
+                            vec![alarm]
                         }
+                    },
+                    Ok(AlarmAction::Deactivate) => match alarms.iter().position(exact) {
+                        Some(index) => vec![alarms.remove(index)],
+                        None => vec![],
+                    },
+                    Err(_) => {
+                        return Err(KvError::new(Code::InvalidArgument, "invalid alarm request"))
                     }
-                    Ok(AlarmAction::Deactivate) => alarms.retain(|a| !matches(a)),
-                    _ => return Err(KvError::new(Code::InvalidArgument, "invalid alarm request")),
-                }
-                let response = if request.action == AlarmAction::Deactivate as i32 {
-                    selected
-                } else {
-                    alarms.iter().filter(|a| matches(a)).cloned().collect()
                 };
                 Ok(json!({"header": mvcc::header(self.revision), "alarms": response}))
             }
@@ -306,78 +315,98 @@ pub(crate) async fn count_logical_usage(db: &impl StateRead) -> Result<crate::st
     Ok(size)
 }
 
-/// Compact every L0 SST and sorted run into one sorted run, and wait up to 8 s for the end.
+/// The wait of a Defragment for its compaction. A Defragment RPC waits up to 60 s, and the
+/// publication of its checkpoint up to 20 s after this.
+pub(crate) const COMPACT_WAIT: Duration = Duration::from_secs(30);
+
+/// The error of a compaction that did not end in time. The job goes on, and a retry waits for it.
+pub(crate) const DEFRAGMENT_TIMED_OUT: &str = "defragmentation timed out";
+
+/// A compaction of every SST that a Defragment submitted.
+pub(crate) struct Rewrite {
+    job: slatedb::compactor::Compaction,
+    /// SlateDB can reuse the destination run ID, so the input SST views identify the input.
+    input: std::collections::HashSet<u128>,
+}
+
+/// The rewrite that no Defragment has seen end yet.
+pub(crate) type LastRewrite = tokio::sync::Mutex<Option<Arc<Rewrite>>>;
+
+/// Compact every L0 SST and sorted run into one sorted run, and poll for the end until `wait` has
+/// passed. A store call in progress at the deadline still finishes first.
 /// The compactor of the database writer runs the job. Defragment uses this.
 /// Return the version of the manifest that shows compaction is complete.
+///
+/// After a timeout, the job stays in `last`. The next call waits for it and submits no new job, so
+/// retries end even when the rewrite takes longer than `wait`.
 ///
 /// `allowed` runs before each submission. A Defragment of a writer whose term ended must not add
 /// a job record, because SlateDB checks no writer epoch at a submission.
 pub(crate) async fn compact_all(
     admin: &slatedb::admin::Admin,
     allowed: &(dyn Fn() -> Result<()> + Send + Sync),
+    last: &LastRewrite,
+    wait: Duration,
 ) -> Result<u64> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let deadline = tokio::time::Instant::now() + wait;
+    let manifest = || async { admin.read_manifest(None).await?.context("missing manifest") };
     loop {
-        let manifest = admin
-            .read_manifest(None)
-            .await?
-            .context("missing manifest")?;
-        let mut sources: Vec<_> = manifest
-            .l0()
-            .iter()
-            .map(|v| SourceId::SstView(v.id))
-            .collect();
-        sources.extend(
-            manifest
-                .compacted()
-                .iter()
-                .map(|r| SourceId::SortedRun(r.id)),
-        );
-        if sources.is_empty() {
-            return Ok(manifest.id());
-        }
-        let destination = manifest.compacted().iter().map(|r| r.id).min().unwrap_or(0);
-        // SlateDB can reuse the destination run ID, so the input SST views identify the input.
-        let input: std::collections::HashSet<_> =
-            manifest.all_sst_views().map(|view| view.id).collect();
-        allowed()?;
-        let job = admin
-            .submit_compaction(CompactionSpec::new(sources, destination))
-            .await?;
-        loop {
-            ensure!(
-                tokio::time::Instant::now() < deadline,
-                "defragmentation timed out"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            if let Some(job) = admin.read_compaction(job.id(), None).await? {
-                match job.status() {
-                    // The compactor commits the manifest after the job. A checkpoint after this
-                    // call must see the new layout: one sorted run and none of the input SSTs.
-                    CompactionStatus::Completed => loop {
-                        let manifest = admin
-                            .read_manifest(None)
-                            .await?
-                            .context("missing manifest")?;
-                        if manifest.compacted().len() <= 1
-                            && !manifest
-                                .all_sst_views()
-                                .any(|view| input.contains(&view.id))
-                        {
-                            return Ok(manifest.id());
-                        }
-                        ensure!(
-                            tokio::time::Instant::now() < deadline,
-                            "defragmentation timed out"
-                        );
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    },
-                    CompactionStatus::Failed => break,
-                    _ => (),
+        let mut pending = last.lock().await;
+        let rewrite = match &*pending {
+            Some(rewrite) => rewrite.clone(),
+            None => {
+                let manifest = manifest().await?;
+                let mut sources: Vec<_> = manifest
+                    .l0()
+                    .iter()
+                    .map(|v| SourceId::SstView(v.id))
+                    .collect();
+                sources.extend(
+                    manifest
+                        .compacted()
+                        .iter()
+                        .map(|r| SourceId::SortedRun(r.id)),
+                );
+                if sources.is_empty() {
+                    return Ok(manifest.id());
                 }
-            } else {
-                break;
+                let destination = manifest.compacted().iter().map(|r| r.id).min().unwrap_or(0);
+                let input = manifest.all_sst_views().map(|view| view.id.0).collect();
+                allowed()?;
+                let job = admin
+                    .submit_compaction(CompactionSpec::new(sources, destination))
+                    .await?;
+                pending.insert(Arc::new(Rewrite { job, input })).clone()
             }
+        };
+        drop(pending);
+        let done = loop {
+            ensure!(tokio::time::Instant::now() < deadline, DEFRAGMENT_TIMED_OUT);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let job = admin.read_compaction(rewrite.job.id(), None).await?;
+            let status = job.map(|job| job.status());
+            // SlateDB keeps the record of the newest finished job only. Without a record, the
+            // manifest shows if the job replaced its input. A checkpoint after this call must
+            // not see the input SSTs.
+            if matches!(status, None | Some(CompactionStatus::Completed)) {
+                let manifest = manifest().await?;
+                if !manifest
+                    .all_sst_views()
+                    .any(|view| rewrite.input.contains(&view.id.0))
+                {
+                    break Some(manifest.id());
+                }
+            }
+            if matches!(status, None | Some(CompactionStatus::Failed)) {
+                break None;
+            }
+        };
+        let mut pending = last.lock().await;
+        if pending.as_ref().is_some_and(|p| Arc::ptr_eq(p, &rewrite)) {
+            *pending = None;
+        }
+        if let Some(manifest) = done {
+            return Ok(manifest);
         }
     }
 }
