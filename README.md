@@ -67,12 +67,19 @@ docker compose start member-3
 docker compose exec member-3 etcdctl get still
 ```
 
-If you are upgrading a demo created with an older root-running image, recreate its volumes once
-so the member data directories inherit the new ownership. This deletes the demo data:
+To upgrade a demo that ran as root, update the checkout and run `docker compose build member-1`.
+All three members use that image. To keep your data, stop all three members. Change the owner
+and group of each member's data directory and its contents to `10001:10001`. The owner needs
+read and write access to the files and read, write, and search access to the directories.
+This also applies to bind mounts. Keep the RustFS volume and its ownership.
+Run `docker compose up -d` to restart.
+
+If you use the demo's named volumes and can discard their data, run these commands after the build.
+They delete the old volumes and start a fresh cluster:
 
 ```sh
 docker compose down -v
-docker compose up -d --build
+docker compose up -d
 ```
 
 Remove the cluster and its data with `docker compose down -v`.
