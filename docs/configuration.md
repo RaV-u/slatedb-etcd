@@ -6,16 +6,20 @@ by default. `--allow-remote` permits remote IPs and DNS names with separate mutu
 
 ## Identity and listeners
 
+Use decimal member IDs or prefix hexadecimal IDs with `0x` or `0X`.
+For `--id`, `--peer`, and `--client-peer`, `16` and `0x10` select the same member.
+The valid range is 1 through 18446744073709551615.
+
 | Flag | Meaning and default |
 | --- | --- |
-| `--id` | Required nonzero decimal or `0x`-prefixed hexadecimal member ID. Keep it with its existing data directory. |
+| `--id` | Required nonzero member ID. Keep it with its existing data directory. |
 | `--listen` | Required client IP and port. |
 | `--allow-remote` | Permit remote addresses with mutual client and peer TLS. |
-| `--peer` | Required, repeatable `ID=IP:PORT` or `ID=URL`. IDs accept decimal or `0x`-prefixed hexadecimal. Include the local member. |
+| `--peer` | Required, repeatable `ID=IP:PORT` or `ID=URL`. Include the local member. |
 | `--dir` | Required directory for the Raft log and the object store binding. |
 | `--cluster-id` | Shared cluster identity; default `slatedb-raft-poc`. |
 | `--peer-listen` | Separate peer bind address. TLS requires this flag. |
-| `--client-peer` | Repeatable `ID=URL` for advertised client addresses. IDs accept decimal or `0x`-prefixed hexadecimal. |
+| `--client-peer` | Repeatable `ID=URL` for advertised client addresses. |
 | `--join` | Join an existing cluster after MemberAdd. Start with a new directory. |
 | `--restore-snapshot` | Restore a native backup into a new directory; conflicts with `--join`. |
 | `--strict-reconfig-check` | `true` by default. Requires an explicit `true` or `false` value. |

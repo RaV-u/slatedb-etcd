@@ -318,10 +318,12 @@ async fn run(args: Args) -> Result<()> {
 }
 
 fn parse_member_id(value: &str) -> std::result::Result<u64, String> {
-    let parsed = if let Some(hex) = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16)
-    } else {
-        value.parse::<u64>()
+    let hex = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"));
+    let parsed = match hex {
+        Some(digits) if !digits.starts_with('+') => u64::from_str_radix(digits, 16),
+        _ => value.parse::<u64>(),
     };
     let id = parsed.map_err(|_| {
         format!("invalid member ID '{value}': expected decimal or 0x-prefixed hexadecimal")
@@ -355,14 +357,37 @@ mod tests {
     #[test]
     fn member_ids_accept_decimal_and_prefixed_hexadecimal() {
         assert_eq!(parse_member_id("16").unwrap(), 16);
+        assert_eq!(parse_member_id("+16").unwrap(), 16);
         assert_eq!(parse_member_id("0x10").unwrap(), 16);
         assert_eq!(parse_member_id("0X10").unwrap(), 16);
     }
 
     #[test]
+    fn member_ids_accept_the_full_nonzero_u64_range() {
+        for value in ["1", "0x01"] {
+            assert_eq!(parse_member_id(value).unwrap(), 1);
+        }
+        for value in ["18446744073709551615", "0XffffFFFFffffFFFF"] {
+            assert_eq!(parse_member_id(value).unwrap(), u64::MAX);
+        }
+        for value in ["0x0", "18446744073709551616", "0x10000000000000000"] {
+            assert!(parse_member_id(value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn hexadecimal_member_ids_require_digits_after_the_prefix() {
+        for value in ["0x", "0x+10", "0X-1", "0x 1", "0xg"] {
+            assert!(parse_member_id(value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
     fn member_ids_reject_zero_and_unprefixed_hexadecimal() {
         assert!(parse_member_id("0").unwrap_err().contains("nonzero"));
-        assert!(parse_member_id("deadbeef").unwrap_err().contains("0x-prefixed"));
+        assert!(parse_member_id("deadbeef")
+            .unwrap_err()
+            .contains("0x-prefixed"));
     }
 
     #[test]
