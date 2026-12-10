@@ -8,14 +8,17 @@ use serde_json::{json, Value};
 use slatedb::compactor::{CompactionSpec, CompactionStatus, SourceId};
 use tonic::Code;
 
-
 fn alarm_text(alarm: &AlarmMember) -> String {
-    let name = match alarm.alarm {
-        1 => "NOSPACE",
-        2 => "CORRUPT",
-        other => return format!("memberID:{} alarm:{other}", alarm.member_id),
+    let member = if alarm.member_id == 0 {
+        String::new()
+    } else {
+        format!("memberID:{} ", alarm.member_id)
     };
-    format!("memberID:{} alarm:{name}", alarm.member_id)
+    match AlarmType::try_from(alarm.alarm) {
+        Ok(AlarmType::None) => member,
+        Ok(kind) => format!("{member}alarm:{} ", kind.as_str_name()),
+        Err(_) => format!("{member}alarm:{} ", alarm.alarm),
+    }
 }
 
 impl StateMachine {
