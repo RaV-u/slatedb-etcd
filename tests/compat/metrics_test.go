@@ -18,6 +18,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
@@ -123,38 +124,68 @@ func exerciseMetrics(t *testing.T, cli *clientv3.Client) {
 	require.Equal(t, float64(p.Header.Revision), after["etcd_debugging_mvcc_current_revision"].Metric[0].GetGauge().GetValue())
 }
 
-func TestMetricsCountAuthenticatedLeaseRenewals(t *testing.T) {
-	c := newClusterSize(t, 1)
-	api := client(t, c.addresses)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	_, err := api.Auth.UserAdd(ctx, "root", "root")
-	require.NoError(t, err)
-	_, err = api.Auth.UserGrantRole(ctx, "root", "root")
-	require.NoError(t, err)
-	_, err = api.Auth.AuthEnable(ctx)
-	require.NoError(t, err)
-
-	authClient, err := clientv3.New(clientv3.Config{
-		Endpoints: c.addresses,
-		Username:  "root",
-		Password:  "root",
-	})
-	require.NoError(t, err)
-	defer authClient.Close()
-
-	lease, err := authClient.Grant(ctx, 12)
-	require.NoError(t, err)
-	before := scrapeMetrics(t, c.addresses[0])
-	_, err = authClient.KeepAliveOnce(ctx, lease.ID)
-	require.NoError(t, err)
-	after := scrapeMetrics(t, c.addresses[0])
-	require.Greater(
-		t,
-		after["etcd_debugging_lease_renewed_total"].Metric[0].GetCounter().GetValue(),
-		before["etcd_debugging_lease_renewed_total"].Metric[0].GetCounter().GetValue(),
-	)
+func TestMetricsCountLeaseRenewalsOnLeader(t *testing.T) {
+	for _, mode := range []string{"noAuth", "auth"} {
+		t.Run(mode, func(t *testing.T) {
+			c := newCluster(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			config := clientv3.Config{DialTimeout: 3 * time.Second}
+			if mode == "auth" {
+				admin := client(t, c.addresses)
+				_, err := admin.UserAdd(ctx, "root", "root")
+				require.NoError(t, err)
+				_, err = admin.UserGrantRole(ctx, "root", "root")
+				require.NoError(t, err)
+				_, err = admin.AuthEnable(ctx)
+				require.NoError(t, err)
+				config.Username, config.Password = "root", "root"
+			}
+			var members []*clientv3.Client
+			for _, addr := range c.addresses {
+				config.Endpoints = []string{addr}
+				api, err := clientv3.New(config)
+				require.NoError(t, err)
+				t.Cleanup(func() { api.Close() })
+				members = append(members, api)
+			}
+			first := c.leader() - 1
+			next := (first + 1) % len(members)
+			lease, err := members[first].Grant(ctx, 60)
+			require.NoError(t, err)
+			expected := make([]float64, len(members))
+			renew := func(leader, follower int) {
+				t.Helper()
+				for _, api := range []*clientv3.Client{members[leader], members[follower]} {
+					reply, err := api.KeepAliveOnce(ctx, lease.ID)
+					require.NoError(t, err)
+					require.Equal(t, lease.TTL, reply.TTL)
+				}
+				_, err := members[follower].KeepAliveOnce(ctx, lease.ID+1)
+				require.ErrorIs(t, err, rpctypes.ErrLeaseNotFound)
+				expected[leader] += 2
+				status, err := members[leader].Status(ctx, c.addresses[leader])
+				require.NoError(t, err)
+				for i, addr := range c.addresses {
+					require.Eventually(t, func() bool {
+						s, err := members[i].Status(ctx, addr)
+						return err == nil && s.RaftAppliedIndex >= status.RaftAppliedIndex
+					}, 5*time.Second, 20*time.Millisecond)
+					const name = "etcd_debugging_lease_renewed_total"
+					metric := scrapeMetrics(t, addr)[name]
+					require.NotNil(t, metric)
+					require.Equal(t, expected[i], metric.Metric[0].GetCounter().GetValue(),
+						"member %d, leader %d", i+1, leader+1)
+				}
+			}
+			renew(first, next)
+			_, err = members[first].MoveLeader(ctx, uint64(next+1))
+			require.NoError(t, err)
+			c.waitReady()
+			require.Equal(t, next+1, c.leader())
+			renew(next, first)
+		})
+	}
 }
 
 func TestMetricsMatchEtcd(t *testing.T) {
