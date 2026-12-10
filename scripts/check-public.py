@@ -21,10 +21,45 @@ def anchors(path):
     return result
 
 
+def reference_targets(text):
+    """Yield source lines and destinations for reference definitions outside code blocks."""
+    definition = re.compile(r"^ {0,3}\[(?!\^)(?:\\.|[^\[\]\\])+\]:[ \t]*(.*)$")
+    destination = re.compile(r'''(?:<([^<>]+)>|([^\s<>]+))(?=[ \t]*(?:$|[ \t]["'(]))''')
+    fence_marker = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+    lines = text.splitlines()
+    fence = ""
+    list_indent = 0
+    for index, line in enumerate(lines):
+        if fence and list_indent and line.strip() and not line.startswith(" " * list_indent):
+            fence = ""
+        if fence:
+            marker = fence_marker.match(line[list_indent:])
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+            continue
+        item = re.match(r"^ {0,3}(?:[-*+]|\d{1,9}[.)]) {1,4}", line)
+        list_indent = item.end() if item else 0
+        marker = fence_marker.match(line[list_indent:])
+        if marker and (marker[1][0] == "~" or "`" not in marker[2]):
+            fence = marker[1]
+            continue
+        match = definition.match(line)
+        if match:
+            value = match[1]
+            number = index + 1
+            if not value and number < len(lines):
+                value = lines[number].lstrip(" \t")
+                number += 1
+            target = destination.match(value)
+            if target:
+                yield number, target[1] or target[2]
+
 
 def check_local_links(path, text, root):
     """Return publication errors and the number of local Markdown links in one document."""
     root = root.resolve()
+    path = path.resolve()
+    name = path.relative_to(root).as_posix()
     errors = []
     links = 0
 
@@ -36,7 +71,6 @@ def check_local_links(path, text, root):
         target = ((path.parent / unquote(link.path)).resolve()
                   if link.path else path.resolve())
         links += 1
-        name = path.relative_to(root).as_posix()
         if not target.is_relative_to(root) or not target.is_file():
             errors.append(f"{name}:{line_number}: missing local link target {target_text}")
         elif link.fragment and target.suffix == ".md" and \
@@ -47,13 +81,11 @@ def check_local_links(path, text, root):
         line_number = text.count("\n", 0, match.start()) + 1
         check(match[1], line_number)
 
-    reference = re.compile(r"^[ \t]{0,3}\[[^\]]+\]:[ \t]*(?:<([^>\r\n]+)>|(\S+))")
-    for line_number, line in enumerate(text.splitlines(), 1):
-        match = reference.match(line)
-        if match:
-            check(match[1] or match[2], line_number)
+    for line_number, target in reference_targets(text):
+        check(target, line_number)
 
     return errors, links
+
 
 def main():
     names = set(subprocess.check_output(

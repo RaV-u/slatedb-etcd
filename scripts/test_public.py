@@ -55,6 +55,33 @@ class PublicLinkTests(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertIn("missing local link target ../tests/compat/missing.json", errors[0])
 
+    def test_wrapped_reference(self):
+        errors, count = self.check('[valid]:\n  guide.md#setup\n[missing]:\n  absent.md\n')
+        self.assertEqual(count, 2)
+        self.assertEqual(errors, ["docs/index.md:4: missing local link target absent.md"])
+
+    def test_code_examples_and_footnotes(self):
+        for fence in ("````", "~~~"):
+            with self.subTest(fence=fence):
+                text = (f"{fence}markdown\n[example]: missing.md\n```\n[code]: more.md\n"
+                        f"{fence}\n\t[indented]: missing.md\n[^note]: A footnote.\n"
+                        "[real]: missing.md\n")
+                errors, count = self.check(text)
+                self.assertEqual(count, 1)
+                self.assertEqual(errors, ["docs/index.md:8: missing local link target missing.md"])
+
+    def test_symlink_to_document_root(self):
+        alias = self.root / "alias"
+        alias.symlink_to(self.docs, target_is_directory=True)
+        self.assertEqual(check_local_links(alias / "index.md", "[guide]: guide.md", alias),
+                         ([], 1))
+
+    def test_list_fence_and_escaped_title(self):
+        errors, count = self.check('- ~~~markdown\n  [example]: absent.md\n  ~~~\n\n'
+                                   r'[real]: missing.md "Read \"Setup\" first"')
+        self.assertEqual(count, 1)
+        self.assertEqual(errors, ["docs/index.md:5: missing local link target missing.md"])
+
 
 if __name__ == "__main__":
     unittest.main()
