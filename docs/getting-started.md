@@ -127,25 +127,24 @@ A write needs a majority and leader apply. Linearizable reads also need quorum.
 All processes share one host and disk, so this example does not prove independent fault tolerance.
 Stop nodes with Ctrl-C. Restart each with its original arguments and directory.
 See [shared state](configuration.md#shared-state).
+
 ## Add a fourth member
 
-Add the new member as a learner from an existing client endpoint. Use the hexadecimal member ID
-printed by `etcdctl`, converted to decimal because `--id` accepts a decimal `u64`:
+Keep the three nodes running. In the client terminal, add the fourth member as a learner.
+If a new cluster reports `unhealthy cluster`, wait five seconds and retry the command.
 
 ```sh
 tmp/bin/etcdctl --endpoints=127.0.0.1:7101 member add node-4 --learner \
   --peer-urls=http://127.0.0.1:7104
-
-# Paste the hexadecimal ID from the "Member ... added" line.
-read -r -p "Hexadecimal member ID: " MEMBER_HEX
-NODE4_ID=$(printf '%d\n' "0x${MEMBER_HEX#0x}")
 ```
 
-Open a fourth terminal and start the learner with a new data directory, the existing cluster ID,
-and the full peer map. Keep the S3 settings from the three-node example:
+Open a separate terminal for the learner. Replace `9abc012345678def` with the hexadecimal ID
+from the `Member ... added` line. Convert it to decimal for the server's `--id` and `--peer` flags.
 
 ```sh
 . tmp/rustfs.env
+MEMBER_HEX=9abc012345678def
+NODE4_ID=$(python3 -c 'import sys; print(int(sys.argv[1], 16))' "$MEMBER_HEX")
 target/release/slatedb-etcd \
   --id "$NODE4_ID" --join --listen 127.0.0.1:7104 \
   --peer 1=127.0.0.1:7101 --peer 2=127.0.0.1:7102 \
@@ -155,15 +154,21 @@ target/release/slatedb-etcd \
   --s3-endpoint "$SLATEDB_S3_TEST_ENDPOINT" --s3-allow-http
 ```
 
-Wait for the learner to install its snapshot and catch up, then promote it and check the membership:
+Return to the client terminal. Replace the example ID with the same hexadecimal ID from
+`member add`. Run the promotion command. If the learner needs to catch up or prove write access,
+wait and retry.
 
 ```sh
-tmp/bin/etcdctl --endpoints=127.0.0.1:7101 member promote "$NODE4_ID"
+tmp/bin/etcdctl --endpoints=127.0.0.1:7101 member promote 9abc012345678def
+```
+
+After promotion succeeds, check that the fourth member shows `false` in the `IS LEARNER` column.
+
+```sh
 tmp/bin/etcdctl --endpoints=127.0.0.1:7101 member list -w table
 ```
 
-If promotion reports that the learner is not yet in sync, wait and retry it. The new process must
-keep its assigned ID and data directory across restarts.
+Keep its ID and data directory across restarts.
 
 ## Next steps
 
