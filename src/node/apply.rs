@@ -225,15 +225,10 @@ pub(super) enum Reply {
     Lease(Outcome<LeaseReply>),
 }
 
-pub(super) enum AppliedLease {
-    Expire { id: i64, generation: u64 },
-    RenewedHere,
-}
-
 pub(super) struct AppliedCommand {
     pub id: String,
     pub change: Option<raft::eraftpb::ConfChange>,
-    pub lease: Option<AppliedLease>,
+    pub lease: Option<LeaseCommand>,
     pub reply: Reply,
 }
 
@@ -855,7 +850,7 @@ async fn apply_into(
         } else {
             &command
         };
-        let mut applied_lease = None;
+        let mut lease_command = None;
         let mut change = change;
         crate::failpoint::hit("apply-before-entry");
         let reply = match command {
@@ -908,20 +903,8 @@ async fn apply_into(
                 Reply::Kv(outcome)
             }
             RaftCommand::Lease { lease, origin, .. } => {
-                let outcome = state.apply_lease_from(entry.index, lease, *origin).await?;
-                applied_lease = match (lease, &outcome.result) {
-                    (LeaseCommand::Expire { id, generation }, _) => Some(AppliedLease::Expire {
-                        id: *id,
-                        generation: *generation,
-                    }),
-                    (_, Ok(LeaseReply::KeepAlive(reply)))
-                        if *origin == header.member && reply.ttl > 0 =>
-                    {
-                        Some(AppliedLease::RenewedHere)
-                    }
-                    _ => None,
-                };
-                Reply::Lease(outcome)
+                lease_command = Some(lease.clone());
+                Reply::Lease(state.apply_lease_from(entry.index, lease, *origin).await?)
             }
             RaftCommand::Compact { compact, .. } => {
                 let mut outcome = state.apply_compaction(entry.index, compact).await?;
@@ -968,7 +951,7 @@ async fn apply_into(
         replies.push(AppliedCommand {
             id: command.id().to_owned(),
             change,
-            lease: applied_lease,
+            lease: lease_command,
             reply,
         });
     }
