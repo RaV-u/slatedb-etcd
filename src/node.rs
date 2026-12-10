@@ -279,6 +279,8 @@ pub struct Node {
     pub(crate) metrics: std::sync::Arc<crate::metrics::Member>,
     /// The cluster and the shared store that this member names on its peer traffic.
     peer: crate::peer::Identity,
+    /// This process can propose entries only after an election advances the stored term.
+    startup_term: u64,
     last_observed_leader: u64,
     watch_feed: watch::Publisher,
     forwarding: forwarding::Publisher,
@@ -572,6 +574,7 @@ impl Node {
             auto_compaction::AutoCompaction::new(retention, Instant::now(), applied.revision)
         });
         let mut node = Self {
+            startup_term: raw.raft.term,
             _disk_cache_lock: disk_cache_lock,
             auto_compaction,
             quota_warned: false,
