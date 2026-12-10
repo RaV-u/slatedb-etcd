@@ -20,6 +20,8 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/client/v3/snapshot"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // processMemory returns the current and peak resident set size of a process in bytes. It reads
@@ -57,6 +59,21 @@ func putRetrying(ctx context.Context, api *clientv3.Client, key, value string) (
 	}
 }
 
+// defragmentRetrying runs Defragment until it succeeds, at most 10 times. On a busy host the
+// compaction of a large state can outlast the server's wait, and the server then returns
+// Unavailable. A retry submits a new compaction of the whole state.
+func defragmentRetrying(ctx context.Context, api *clientv3.Client, endpoint string) error {
+	var err error
+	for attempt := 0; attempt < 10; attempt++ {
+		_, err = api.Defragment(ctx, endpoint)
+		if status.Code(err) != codes.Unavailable {
+			return err
+		}
+		time.Sleep(time.Second)
+	}
+	return fmt.Errorf("Defragment kept failing: %w", err)
+}
+
 // TestNativeSnapshotStreamsLargeState saves more than the former 64 MiB limit through the
 // etcdctl save path while writes continue, then restores it and writes.
 // SLATEDB_SNAPSHOT_TEST_MIB sets the state size. TestFailpointSharedRestore stops such a restore.
@@ -92,13 +109,19 @@ func TestNativeSnapshotStreamsLargeState(t *testing.T) {
 	stream.Close()
 
 	// Flush the loaded rows first. The save would otherwise also pay for that memtable flush.
-	_, err = source.http(1, "/checkpoint", map[string]any{})
+	// On a busy host the checkpoint can outlast its wait and return 503; it is retryable.
+	for attempt := 0; attempt < 10; attempt++ {
+		_, err = source.http(1, "/checkpoint", map[string]any{})
+		if err == nil || !strings.HasPrefix(err.Error(), "HTTP 503") || ctx.Err() != nil {
+			break
+		}
+		time.Sleep(time.Second)
+	}
 	require.NoError(t, err)
 	// Compact them too. Background compactions of the loaded rows hold their SST upload buffers in
 	// memory, about 100 MiB on S3, and would count against the save (#157). Defragment returns
 	// after the data is one sorted run, so no compaction runs during the save.
-	_, err = api.Defragment(ctx, source.addresses[0])
-	require.NoError(t, err)
+	require.NoError(t, defragmentRetrying(ctx, api, source.addresses[0]))
 	save := func(name string) (string, time.Duration) {
 		file := filepath.Join(t.TempDir(), name)
 		started := time.Now()

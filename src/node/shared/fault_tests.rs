@@ -6,7 +6,7 @@ use super::super::tests::{eventually, new_writer, shared_config, status};
 use super::*;
 use crate::object::faults::{
     FaultStore, CORRUPT_MANIFEST, DELAY_SHARED, FAIL_PUT, FAIL_STATE_PUT, PAUSE_PUT,
-    STALL_BOOTSTRAP_READ, STALL_MANIFEST_READ, STALL_STATE_PUT,
+    STALL_BOOTSTRAP_READ, STALL_MANIFEST_READ, STALL_STATE_PUT, STATE_OUTAGE,
 };
 use crate::proto::etcdserverpb::{
     kv_client::KvClient, maintenance_client::MaintenanceClient, MoveLeaderRequest, PutRequest,
@@ -49,7 +49,7 @@ fn the_backoff_doubles_to_its_cap_and_a_publication_ends_the_mark() {
     let delays: Vec<_> = (0..7)
         .map(|_| task.failed(Fault::Unavailable, "throttled"))
         .collect();
-    assert_eq!(delays, [1, 2, 4, 8, 16, 30, 30].map(Duration::from_secs));
+    assert_eq!(delays, [1, 2, 4, 5, 5, 5, 5].map(Duration::from_secs));
     assert!(health.handoff_due());
     // A writer that opens again is not down. The count stays until a publication.
     task.opened();
@@ -541,6 +541,24 @@ fn clock() -> Clock {
     Clock::system(None)
 }
 
+/// A store outage shorter than the writer's retries causes no writer fault: the writer keeps its
+/// memtables and flushes them when the store recovers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_writer_retries_through_a_short_store_outage() {
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let mut leader = Leader::open(faults.clone(), Duration::from_millis(100), clock()).await;
+    leader.lead(2);
+    let index = leader.put("k-before").await;
+    leader.covered(index, Duration::from_secs(10)).await;
+    faults.set(STATE_OUTAGE);
+    let index = leader.put("k-outage").await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    faults.set(0);
+    leader.covered(index, Duration::from_secs(20)).await;
+    assert_eq!(leader.writer().health().total(), 0);
+    leader.close().await;
+}
+
 /// Item 1 of the review: the publication of a Defragment fails, and the writer opens again.
 /// The republish request survives the open, so the Defragment completes with no new write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -711,7 +729,7 @@ async fn at_most_one_hung_close_stays_and_a_shutdown_does_not_wait_for_it() {
     let mut writers = vec![];
     for n in 0..3 {
         let writer = hung_writer(&faults, &format!("hung-{n}")).await;
-        task.abandon(writer.clone());
+        task.abandon(crate::state::shared::WriterDb::shared(writer.clone()));
         writers.push(writer);
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -724,7 +742,7 @@ async fn at_most_one_hung_close_stays_and_a_shutdown_does_not_wait_for_it() {
     let (ending, closing) = (task.clone(), late.clone());
     leader.writer().tasks().spawn(async move {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        ending.abandon(closing);
+        ending.abandon(crate::state::shared::WriterDb::shared(closing));
         (2, Ok(()))
     });
     // The test and the hung flush hold each writer. Only the newest close holds one more.
@@ -929,9 +947,14 @@ async fn a_defragment_gets_the_open_writer_with_its_clock() {
         panic!("the published writer has no slot");
     };
     db.flush().await.unwrap();
-    crate::state::maintenance::compact_all(&admin, &|| Ok(()))
-        .await
-        .unwrap();
+    crate::state::maintenance::compact_all(
+        &admin,
+        &|| Ok(()),
+        &Default::default(),
+        crate::state::maintenance::COMPACT_WAIT,
+    )
+    .await
+    .unwrap();
     leader.writer().hold_open(None);
     resume.notify_one();
     leader.close().await;
@@ -1241,6 +1264,51 @@ async fn a_refused_defragment_job_is_retryable() {
     leader.close().await;
 }
 
+/// A Defragment whose compaction outlasts its wait fails with a retryable `Unavailable`, not
+/// `DataLoss` for corrupt data, and its retry joins the same compaction. Held SST reads keep the compaction from finishing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_defragment_whose_compaction_outlasts_its_wait_is_retryable() {
+    use crate::object::faults::{FaultStore, HOLD_SST_GET};
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let clock = clock();
+    clock.lead(2);
+    let mut leader = Leader::open(faults.clone(), Duration::from_millis(100), clock.clone()).await;
+    leader.lead(2);
+    leader.covered(1, Duration::from_secs(10)).await;
+    leader.put("before").await;
+    leader.covered(2, Duration::from_secs(10)).await;
+    faults.set(HOLD_SST_GET);
+    let defragment = Defragment {
+        compact_wait: Duration::from_millis(500),
+        ..leader.writer().defragment(2).unwrap()
+    };
+    // A Defragment that ignored its wait would hold the reads forever.
+    let result = tokio::time::timeout(Duration::from_secs(5), defragment.run()).await;
+    faults.set(0);
+    let error = result
+        .expect("the Defragment ignored its wait")
+        .unwrap_err();
+    assert_eq!(
+        error.code,
+        tonic::Code::Unavailable as i32,
+        "{}",
+        error.message
+    );
+    assert_eq!(error.message, "etcdserver: defragmentation timed out");
+
+    // A retry waits for the job that the first call left running. It submits no new job.
+    let retry = leader.writer().defragment(2).unwrap();
+    crate::state::maintenance::compact_all(
+        &retry.admin,
+        &|| anyhow::bail!("the retry submitted a new job"),
+        &retry.last_rewrite,
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    leader.close().await;
+}
+
 /// Sig-Codex, round 4: `sync_writer` refreshes the clock before the leadership receiver. In
 /// that window the gate refuses the Defragment's submission while the receiver still shows the
 /// term. The reply is the lost-leader error, not `DataLoss`.
@@ -1437,8 +1505,8 @@ async fn a_flush_error_rewrites_the_overlay_into_the_next_checkpoint() {
     server.shutdown().await.unwrap();
 }
 
-/// The overlay limits hold while the writer fails: proposals fail at the soft limit, and apply
-/// pauses at the hard limit. Both end after the store recovers. A linearizable Range above the
+/// The overlay limits hold while the writer fails: writes wait unproposed at the soft limit and
+/// fail at their deadline, and apply pauses at the hard limit. Both end after the store recovers. A linearizable Range above the
 /// paused apply fails with Unavailable within the 5 s read wait, so a client can retry on another
 /// member, and succeeds after the recovery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1479,9 +1547,25 @@ async fn the_overlay_limits_hold_while_the_writer_fails() {
         status(&server).await["shared_state"]["writer"]["paused"] == true
     })
     .await;
+    // New writes wait unproposed while the store fails, then fail at the 5 s request timeout
+    // with etcd's error. No reply is lost, and the queue drains.
+    let started = Instant::now();
+    let late = (0..32_u8).map(|n| {
+        let mut kv = KvClient::new(channel.clone());
+        async move { kv.put(put(&format!("k-late{n}"), "x")).await }
+    });
+    for rejected in futures::future::join_all(late).await {
+        let rejected = rejected.unwrap_err();
+        assert_eq!(
+            rejected.code(),
+            tonic::Code::ResourceExhausted,
+            "{rejected}"
+        );
+        assert_eq!(rejected.message(), "etcdserver: too many requests");
+    }
+    assert!(started.elapsed() >= Duration::from_secs(4));
+    assert_eq!(status(&server).await["waiting_proposals"], 0);
     let mut kv = KvClient::new(channel.clone());
-    let rejected = kv.put(put("k-late", "x")).await.unwrap_err();
-    assert!(rejected.message().contains("too many"), "{rejected}");
     eventually("a committed entry that waits for apply", async || {
         let status = status(&server).await;
         status["applied_index"].as_u64() < status["commit_index"].as_u64()
@@ -1515,6 +1599,48 @@ async fn the_overlay_limits_hold_while_the_writer_fails() {
     kv.range(linear).await.unwrap();
     kv.put(put("k-after", "x")).await.unwrap();
     server.shutdown().await.unwrap();
+}
+
+/// The run loop ticks Raft at the configured heartbeat. With a 300 ms heartbeat and a 3 s
+/// election timeout, a member campaigns after at least 10 ticks; the first tick comes at once, so
+/// that takes 2.7 s. Ticked by the 100 ms member timer, every randomized timeout of 10 to 19
+/// ticks would end within 1.9 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_election_waits_for_the_configured_timeout() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let peers: std::collections::BTreeMap<u64, String> =
+        (1..=3).map(|id| (id, crate::server::test_port())).collect();
+    let started = Instant::now();
+    let mut servers = vec![];
+    for id in 1..=3 {
+        let store = Arc::new(FaultStore::new(store.clone()));
+        let mut config = shared_config(&dir.path().join(id.to_string()), &store);
+        config.id = id;
+        config.listen = peers[&id].parse().unwrap();
+        config.peers = peers.clone();
+        config.client_peers = peers.clone();
+        config.raft_timing = crate::node::RaftTiming::new(300, 3000).unwrap();
+        servers.push(Server::start(config).await.unwrap());
+    }
+    let elected = loop {
+        let mut leading = false;
+        for server in &servers {
+            leading |= status(server).await["role"] == "Leader";
+        }
+        if leading {
+            break started.elapsed();
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "no leader");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(
+        elected >= Duration::from_millis(2500),
+        "elected after {elected:?}"
+    );
+    for server in servers {
+        server.shutdown().await.unwrap();
+    }
 }
 
 /// Three shared voters, each behind its own fault store over one object store. Each member's
@@ -1685,7 +1811,7 @@ async fn a_fault_on_the_leader_moves_leadership_once() {
 }
 
 /// A write fault of the whole backend. No member stops, leadership moves at most once per
-/// member, and proposals fail at the soft limit. After the fault clears the cluster recovers.
+/// member, and writes fail at the soft limit after their request timeout. After the fault clears the cluster recovers.
 /// Then a later fault on the new leader alone moves leadership to a member whose mark is older
 /// than that leader's publication.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -1694,13 +1820,17 @@ async fn a_fault_on_every_member_moves_leadership_at_most_once_per_member() {
     for id in 1..=3 {
         cluster.fault(id).set(FAIL_STATE_PUT);
     }
+    // A write above the soft limit waits for the 5 s request timeout, so stop at the first.
     let mut rejected = false;
     for n in 0..32 {
         if let Err(status) = cluster.put(&format!("k{n}-{}", "x".repeat(8 * 1024))).await {
-            rejected |= status.message().contains("too many");
+            rejected |= status.code() == tonic::Code::ResourceExhausted;
+        }
+        if rejected {
+            break;
         }
     }
-    assert!(rejected, "no proposal failed at the soft limit");
+    assert!(rejected, "no write failed at the soft limit");
     let leaders = cluster.leaders(Duration::from_secs(40)).await;
     let mut seen = leaders.clone();
     seen.sort_unstable();
@@ -1887,7 +2017,78 @@ async fn a_hung_upload_restarts_the_writer_within_the_bound() {
     server.shutdown().await.unwrap();
 }
 
-/// Liveness (a): one voter whose writes fail for more than 70 s, past the 30 s backoff cap.
+/// The reads of a new checkpoint fail with storage errors, more often than a base reader
+/// retries. The publisher retries them, so the writer stays up and publishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_publisher_retries_the_reads_of_its_new_checkpoint() {
+    let mut leader = Leader::open(
+        Arc::new(InMemory::new()),
+        Duration::from_millis(100),
+        clock(),
+    )
+    .await;
+    leader.lead(2);
+    let index = leader.put("k-before").await;
+    leader.covered(index, Duration::from_secs(10)).await;
+    let source = leader.handles.source.clone();
+    let failures = [&source.unavailable_opens, &source.unavailable_member_reads];
+    for left in failures {
+        left.store(5, std::sync::atomic::Ordering::Relaxed);
+    }
+    let index = leader.put("k-later").await;
+    leader.covered(index, Duration::from_secs(20)).await;
+    for left in failures {
+        assert_eq!(left.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+    assert_eq!(leader.writer().health().total(), 0);
+    leader.close().await;
+}
+
+/// An outage of every read, list, and put of the shared database that outlasts the writer's
+/// retries, so the writer fails. The writes that the member acks in the outage stay in the Raft
+/// log and the overlay. After the store recovers, a writer publishes them, and both read kinds
+/// return them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_outage_past_the_retries_ends_in_a_publication() {
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = shared_config(dir.path(), &faults);
+    // One retry in place of 30, so a store call fails at once and not after the watchdog.
+    config.writer_retries = Some(1);
+    let server = Server::start(config).await.unwrap();
+    server.wait_ready(Duration::from_secs(15)).await.unwrap();
+    eventually("the first checkpoint", async || {
+        status(&server).await["shared_state"]["applied_view_checkpoints"].as_u64() > Some(0)
+    })
+    .await;
+    faults.set(STATE_OUTAGE);
+    let mut kv = KvClient::new(channel(&server).await);
+    kv.put(put("k-early", "v")).await.unwrap();
+    // A fault and no stall: the writer used up its retries before the watchdog.
+    until("a writer fault", Duration::from_secs(15), async || {
+        health(&status(&server).await)["faults"].as_u64() > Some(0)
+    })
+    .await;
+    kv.put(put("k-late", "v")).await.unwrap();
+    let failing = status(&server).await;
+    assert_eq!(health(&failing)["stalled"], false, "{failing}");
+    faults.set(0);
+    until(
+        "a publication after the outage",
+        Duration::from_secs(20),
+        async || {
+            let status = status(&server).await;
+            status["shared_state"]["overlay_bytes"] == 0 && health(&status)["marked"] == false
+        },
+    )
+    .await;
+    let expected = ["k-early", "k-late"].map(|key| (key.to_owned(), "v".to_owned()));
+    assert_eq!(keys(&server, true).await, expected);
+    assert_eq!(keys(&server, false).await, expected);
+    server.shutdown().await.unwrap();
+}
+
+/// Liveness (a): one voter whose writes fail for more than 70 s, past the backoff cap.
 /// After the store recovers, the writer publishes within one backoff.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_voter_publishes_within_a_backoff_after_a_long_outage() {
@@ -1907,7 +2108,7 @@ async fn one_voter_publishes_within_a_backoff_after_a_long_outage() {
     tokio::time::sleep(Duration::from_secs(75)).await;
     let failing = status(&server).await;
     assert!(health(&failing)["consecutive_failures"].as_u64() >= Some(6));
-    // The 30 s waits of the backoff are no stall.
+    // The waits of the backoff are no stall.
     assert_eq!(health(&failing)["stalled"], false);
     assert_eq!(
         health(&failing)["faults"],
@@ -1942,7 +2143,7 @@ async fn the_last_leader_publishes_within_a_backoff_after_a_long_outage() {
     let failing = status(cluster.member(last)).await;
     let failures = health(&failing)["consecutive_failures"].as_u64();
     assert!(failures >= Some(6), "{failures:?}");
-    // The 30 s waits of the backoff are no stall.
+    // The waits of the backoff are no stall.
     assert_eq!(health(&failing)["stalled"], false);
     // The store recovers with the latency of S3, so each step spans several ticks.
     for id in 1..=3 {

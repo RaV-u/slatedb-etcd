@@ -9,9 +9,9 @@ of newer applied batches. The design is in `docs/shared-state.md`. The flags are
 
 | Property | Shared state |
 | --- | --- |
-| Copies of each SST | One for the cluster |
+| Copies of each SST in object storage | One for the cluster; members also cache SSTs locally |
 | S3 writes, flushes, and compactions | The leader only |
-| Raft snapshot for a new member | A checkpoint name, no data copy |
+| Raft snapshot for a new member | A checkpoint name; the member reads S3 |
 | Fault domain | A lost object affects all members |
 | Write access | Every voter can write the shared prefix |
 | Leader change | The writer clock must stay near the voter clocks |
@@ -146,21 +146,24 @@ Manual cleanup with `off`:
 
 ## Clocks
 
-The writer clock is the later of the stored writer time and the local clock. It never goes
-back. A new leader whose clock is behind writes at once at the stored time. Its clock stands
-still until the local clock passes it. `/status` shows the lag at the writer open as
-`clock.behind_ms`, and `slatedb_etcd_shared_clock_skew_milliseconds` exports it.
+The writer clock follows the local clock and never goes back. A new leader whose clock is behind
+the stored writer time writes at once at the stored time. Its clock then runs at half speed until
+the local clock passes it, so SlateDB's timeouts still run, at twice their length. `/status`
+shows the lag at the writer open as `clock.behind_ms`, and
+`slatedb_etcd_shared_clock_skew_milliseconds` exports it.
 
 Keep host clocks synchronized with NTP, also on the host of a snapshot restore. A leader with a
-fast clock moves the stored time ahead, and SlateDB's GC and checkpoint age limits are short by
-that amount until real time catches up. See [Clocks](shared-state.md#clocks).
+fast clock moves the stored time ahead for twice that lead. Until then, SlateDB's GC and
+checkpoint age limits are short by the remaining lead. See [Clocks](shared-state.md#clocks).
 
 ## Memory
 
 - The overlay holds the applied batches above the base. It holds about `--view-max-age` of
   writes, or more when S3 is slow.
-- The leader rejects client proposals while the overlay is above `--overlay-max-bytes`. Apply
-  waits above twice that limit. Raft still persists and acknowledges entries.
+- New client writes wait before proposal while the overlay is above `--overlay-max-bytes`. A
+  write that waits 5 s fails with `ResourceExhausted` "etcdserver: too many requests", as in
+  etcd; it was not proposed. Membership changes fail at once. Apply waits above twice that
+  limit. Raft still persists and acknowledges entries.
 - `--view-pin-max` is a storage deadline of each read attempt. A read that runs again keeps
   its view. A native backup has no deadline. It ends when its client takes no message for 60 s.
 - Reads and backups keep the overlay segments of their views after a base switch. Reads have no
@@ -266,9 +269,9 @@ members.
 | --- | --- |
 | The leader stops with unflushed writes | The new leader materializes them from its overlay |
 | The old leader is partitioned | Its writer is fenced. It cannot change the manifest |
-| S3 is slow or down | New proposals fail at the overlay limit. Apply pauses at 2x |
-| One member cannot write to S3 | Its writer retries. The lead moves once to a healthy voter |
-| No member can write to S3 | Each writer retries after at most 30 s. Reads continue |
+| S3 is slow or down | New writes wait up to 5 s at the overlay limit. Apply pauses at 2x |
+| One member cannot write to S3 | The lead moves once after about 30 s (see below) |
+| No member can write to S3 | Each writer retries after at most 5 s. Reads continue |
 | The writer cannot use the data | The writer halts and retries after at most 5 minutes |
 | A writer step hangs for 30 s | The lead moves, or the writer drops the step and opens again |
 | A checkpoint open fails | The member tries again with a backoff from 100 ms to 2 s |
@@ -279,6 +282,10 @@ members.
 | All members restart | Each member opens the newest checkpoint and replays its log |
 | A member uses another bucket or prefix | Peers refuse its traffic. It cannot join the quorum |
 | The shared database is lost | All members lose state together. Restore from a backup |
+
+When one member alone cannot write to S3, the lead moves after about 30 s (`STALL`) and client
+writes wait at the overlay limit until then: this slower handoff is the price of 30 retries per
+store call, which let a writer ride through a short outage of the whole store.
 
 `/status` reports the writer health under `shared_state.writer.health`: the failures in a row,
 the time since the first one, the class and text of the last error, the fault mark, and the
