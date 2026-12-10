@@ -30,10 +30,10 @@ x-member: &member
       --listen-metrics-urls "http://127.0.0.1:$$2" $$MEMBER_FLAGS
 
 x-healthcheck: &healthcheck
-  interval: 2s
+  interval: 30s
   timeout: 2s
-  retries: 30
-  start_period: 5s
+  retries: 3
+  start_period: 30s
 
 services:
   rustfs:
